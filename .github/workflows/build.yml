@@ -1,0 +1,25 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    # The demo needs a kernel with user namespaces; GitHub's Ubuntu runners have
+    # them enabled, so the full self-test can run here.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y build-essential
+
+      - name: Build
+        run: make
+
+      - name: Build root filesystem
+        run: make rootfs
+
+      - name: Self-test
+        run: make check
