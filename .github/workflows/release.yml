@@ -74,7 +74,9 @@ jobs:
             echo "### Commits" >> release-notes.md
           fi
           echo "" >> release-notes.md
-          git log --no-merges --format='- %s (`%h`)' "$range" | grep -v 'release:' >> release-notes.md || true
+          git log --no-merges --format='- %s (`%h`)' "$range" \
+            | grep -Ev '^\- (release:|ci: (add )?(temporary )?(environment )?(diagnostic|probe))' \
+            >> release-notes.md || true
           echo "release-notes.md written for range ${range}"
 
       - name: Publish release
