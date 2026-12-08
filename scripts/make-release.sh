@@ -56,7 +56,9 @@ EOF
 
 tar -czf "$OUT/$NAME.tar.gz" -C "$OUT" "$NAME"
 rm -rf "$STAGE"
-sha256sum "$OUT/$NAME.tar.gz" > "$OUT/$NAME.tar.gz.sha256"
+# Write the digest with a bare filename so `sha256sum -c` works from wherever
+# the two release assets are downloaded side by side.
+(cd "$OUT" && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
 
 echo "built $OUT/$NAME.tar.gz"
 cat "$OUT/$NAME.tar.gz.sha256"
