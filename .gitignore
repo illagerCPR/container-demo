@@ -1,10 +1,14 @@
 # Build output
 build/
+dist/
 
 # The container image is assembled by `make rootfs`: keep the directory as a
 # placeholder but not the compiled files inside it.
 rootfs/init
 rootfs/proc/
+
+# The Alpine filesystem downloaded by `make alpine` (~3.7 MB compressed).
+alpine/
 
 # The private memory database created by the AI assistant.
 # Never commit it, and never clean it away.

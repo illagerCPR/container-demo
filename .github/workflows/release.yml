@@ -1,0 +1,90 @@
+name: release
+
+# Push a tag such as v0.1.0 to publish a GitHub release:
+#   git tag -s v0.1.0 -m "v0.1.0" && git push origin v0.1.0
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: publish ${{ github.ref_name }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history, needed to generate release notes
+
+      - name: Install toolchain
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential
+
+      - name: Build
+        run: make CFLAGS="-O2 -g -Wall -Wextra -Werror"
+
+      - name: Build root filesystem
+        run: make rootfs
+
+      - name: Test (tiny image)
+        run: sudo --preserve-env=PATH make check
+
+      - name: Fetch and test Alpine
+        run: |
+          ./scripts/fetch-alpine.sh
+          sudo --preserve-env=PATH make alpine-check
+
+      - name: Build archives
+        run: VERSION="${GITHUB_REF_NAME}" ./scripts/make-release.sh
+
+      - name: Generate release notes
+        id: notes
+        run: |
+          cat > release-notes.md <<EOF
+          ## minictr ${GITHUB_REF_NAME}
+
+          A minimal container runtime written in C, built directly on Linux
+          namespaces, \`pivot_root(2)\`, procfs and cgroup v2. No Docker, no runc.
+
+          ### What is in this release
+
+          | File | Description |
+          | ---- | ----------- |
+          | \`*-x86_64.tar.gz\` | The \`minictr\` runtime, the tiny \`init\` image and the docs |
+          | \`*.sha256\` | SHA-256 of the archive |
+
+          ### Quick start
+
+          \`\`\`console
+          tar -xzf minictr-${GITHUB_REF_NAME#v}-x86_64.tar.gz
+          cd minictr-${GITHUB_REF_NAME#v}-x86_64
+          ./minictr run --rootfs ./rootfs --hostname demo -- /init 0
+          \`\`\`
+
+          EOF
+          # Append the commit log since the previous tag, newest first.
+          prev="$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
+          if [ -n "$prev" ]; then
+            range="${prev}..${GITHUB_REF_NAME}"
+            echo "### Changes since ${prev}" >> release-notes.md
+          else
+            range="${GITHUB_REF_NAME}"
+            echo "### Commits" >> release-notes.md
+          fi
+          echo "" >> release-notes.md
+          git log --no-merges --format='- %s (`%h`)' "$range" | grep -v 'release:' >> release-notes.md || true
+          echo "release-notes.md written for range ${range}"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: minictr ${{ github.ref_name }}
+          body_path: release-notes.md
+          files: |
+            dist/*.tar.gz
+            dist/*.sha256
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true

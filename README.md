@@ -41,7 +41,7 @@ host                            minictr                    container
 $ make               # -> build/minictr and build/init (static)
 $ make rootfs        # copies build/init into rootfs/
 $ make demo          # runs the container
-$ make check         # four self-tests
+$ make check         # five self-tests on the tiny image
 ```
 
 Output of `make demo`:
@@ -89,14 +89,41 @@ $ ./build/minictr run --rootfs ./rootfs -- /init
 $ sudo ./build/minictr run --rootfs ./rootfs --memory 32 --pids 16 -- /init
 ```
 
+## Running a real distribution: Alpine
+
+The tiny `rootfs/` is only a placeholder. To see a genuine Linux userland boot
+inside the container, fetch the official Alpine minirootfs:
+
+```console
+$ make alpine          # downloads + unpacks ./alpine (checksum verified)
+$ make alpine-demo     # boots /bin/sh inside Alpine
+$ make alpine-check    # five assertions against the real image
+```
+
+```console
+$ sudo ./build/minictr run --rootfs ./alpine --hostname alpine -- /bin/sh
+/ # cat /etc/alpine-release
+3.25.0
+/ # ps aux
+PID   USER     TIME  COMMAND
+    1 root      0:00 /bin/sh          <- PID 1, and the only process
+/ # ls /home                          <- the host's /home is not here
+```
+
+Running it as root is worthwhile: the runtime then skips the user namespace,
+so setuid binaries and device nodes behave exactly as on a real system. Without
+root it still works, with the caller's UID mapped to container root.
+
 ## How it works, step by step
 
-1. **Clone into namespaces.** The parent calls `clone(2)` with `CLONE_NEWUSER`
-   plus the PID, mount, UTS, IPC and net namespaces. Only the child changes;
-   the parent keeps running in the host namespaces.
+1. **Clone into namespaces.** The parent calls `clone(2)` with the PID, mount,
+   UTS, IPC and net namespaces, plus `CLONE_NEWUSER` when it is not already
+   root. Only the child changes; the parent keeps running on the host.
 2. **Map root.** The parent writes `0 <host-uid> 1` into `/proc/<pid>/uid_map`
    and, after `setgroups=deny`, into `gid_map`. Inside the child, UID 0 *is*
-   the caller's own UID, so no real privilege is gained.
+   the caller's own UID, so no real privilege is gained. Started with `sudo`,
+   this step is skipped and the child is genuinely privileged inside the image,
+   which a full distribution needs.
 3. **Private mounts.** The child makes its mount namespace private, bind-mounts
    `--rootfs` onto a temporary directory, and reaches the point where the image
    is the only filesystem left.

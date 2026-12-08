@@ -176,6 +176,7 @@ int main(int argc, char **argv)
 	int sync_pipe[2];
 	pid_t pid = -1;
 	int child_reaped = 0;
+	int root_mode = 0;
 
 	/* Read end of the parent->child gate; the child inherits this global. */
 	sync_fd = -1;
@@ -188,17 +189,22 @@ int main(int argc, char **argv)
 
 	/*
 	 * Only these namespaces are requested; the parent stays untouched.
-	 * CLONE_NEWUSER must be requested together with the others so that the
-	 * mount namespace is owned by the new user namespace (otherwise an
-	 * unprivileged process may not mount procfs in it).
+	 *
+	 * SIGCHLD lives in the low byte of the flags word and tells the kernel to
+	 * keep the child waitable. With a low byte of 0 the kernel auto-reaps it
+	 * and waitpid(2) can only fail with ECHILD - which is also how the exit
+	 * status would get lost.
+	 *
+	 * CLONE_NEWUSER is requested only when we are not already root: as root
+	 * there is no mapping to write, and skipping the user namespace leaves the
+	 * child with the full capability set, which is what lets an image like
+	 * Alpine be used unmodified (setuid binaries, mknod, real file owners).
 	 */
-	/*
-	 * SIGCHLD must be in the low byte: it tells the kernel to notify (and
-	 * keep waitable) this child on exit. Without it the low byte is 0, the
-	 * kernel auto-reaps the child, and waitpid(2) can only return ECHILD.
-	 */
-	flags = SIGCHLD | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS |
-		CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNET;
+	flags = SIGCHLD | CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS |
+		CLONE_NEWIPC | CLONE_NEWNET;
+	root_mode = (geteuid() == 0);
+	if (!root_mode)
+		flags |= CLONE_NEWUSER;
 
 	/*
 	 * The child must not touch its filesystem until the parent has written
@@ -220,7 +226,8 @@ int main(int argc, char **argv)
 	if (pid < 0)
 		die_errno("clone");
 
-	configure_userns(pid);
+	if (!root_mode)
+		configure_userns(pid);
 	configure_cgroups(pid, &c);
 
 	/* Release the child: close the writing end, it unblocks on EOF. */

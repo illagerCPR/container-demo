@@ -41,7 +41,7 @@ runc——整个运行时直接建立在 `clone(2)`、`mount(2)`、`pivot_root(2
 $ make               # 生成 build/minictr 与静态链接的 build/init
 $ make rootfs        # 把 init 复制进 rootfs/，构成容器镜像目录
 $ make demo          # 运行容器
-$ make check         # 运行四项自检
+$ make check         # 运行五项自检
 ```
 
 `make demo` 的输出：
@@ -89,13 +89,39 @@ $ ./build/minictr run --rootfs ./rootfs -- /init
 $ sudo ./build/minictr run --rootfs ./rootfs --memory 32 --pids 16 -- /init
 ```
 
+## 跑一个真实发行版：Alpine
+
+`rootfs/` 里的迷你镜像只是占位符。想看真实的 Linux 用户态在容器里启动，
+就下载 Alpine 官方的 minirootfs：
+
+```console
+$ make alpine          # 下载并解包到 ./alpine（校验 SHA-256）
+$ make alpine-demo     # 在 Alpine 里启动 /bin/sh
+$ make alpine-check    # 针对真实镜像跑五项断言
+```
+
+```console
+$ sudo ./build/minictr run --rootfs ./alpine --hostname alpine -- /bin/sh
+/ # cat /etc/alpine-release
+3.25.0
+/ # ps aux
+PID   USER     TIME  COMMAND
+    1 root      0:00 /bin/sh          <- 它是 PID 1，也是唯一的进程
+/ # ls /home                          <- 宿主机的 /home 不在这里
+```
+
+用 root 运行是值得的：此时运行时会跳过 user 命名空间，setuid 程序与设备节点
+的表现和真机一致。不用 root 也能跑，只是调用者的 UID 被映射成容器内的 root。
+
 ## 五步看懂它
 
-1. **进入命名空间**：父进程调用 `clone(2)`，同时请求 `CLONE_NEWUSER` 与
-   PID、mount、UTS、IPC、net 五类命名空间，只有子进程进入新世界。
-2. **映射身份**：父进程把 `0 <宿主机uid> 1` 写进 `/proc/<pid>/uid_map`，
-   先写 `setgroups=deny` 再写 `gid_map`。于是子进程里的 UID 0 其实就是调用者
-   自己，并没有获得额外权限。
+1. **进入命名空间**：父进程调用 `clone(2)`，请求 PID、mount、UTS、IPC、net
+   五类命名空间；如果自己不是 root，再额外请求 `CLONE_NEWUSER`。只有子进程
+   进入新世界。
+2. **映射身份**：若不是 root，父进程把 `0 <宿主机uid> 1` 写进
+   `/proc/<pid>/uid_map`，先写 `setgroups=deny` 再写 `gid_map`。于是子进程里
+   的 UID 0 其实就是调用者自己，并没有获得额外权限。用 `sudo` 启动时这一步
+   被跳过，子进程在镜像内是真正的特权身份——完整的发行版镜像正需要这个。
 3. **私有挂载**：子进程把挂载传播设为 private，再把 `--rootfs` 绑定挂载到
    一个临时目录上，为 `pivot_root` 准备挂载点。
 4. **切换根目录**：`pivot_root(2)` 把镜像目录变成新的 `/`，旧根被挪到它下面，

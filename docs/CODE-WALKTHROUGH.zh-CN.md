@@ -333,16 +333,19 @@ drop_setgroups_permission();
 #### 选择命名空间
 
 ```c
-flags = SIGCHLD | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS |
-	CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNET;
+flags = SIGCHLD | CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS |
+	CLONE_NEWIPC | CLONE_NEWNET;
+root_mode = (geteuid() == 0);
+if (!root_mode)
+	flags |= CLONE_NEWUSER;
 ```
 
-这行是程序的灵魂，逐个看：
+这段是程序的灵魂，逐个看：
 
 | 标志 | 新命名空间 | 效果 |
 | --- | --- | --- |
 | `SIGCHLD` | （不是命名空间） | 子进程退出时给父进程发信号，并保持可 wait |
-| `CLONE_NEWUSER` | user | 子进程拥有独立的 UID/GID 映射 |
+| `CLONE_NEWUSER` | user | 子进程拥有独立的 UID/GID 映射（仅非 root 时请求） |
 | `CLONE_NEWPID` | PID | 子进程成为新 PID 空间的 1 号 |
 | `CLONE_NEWNS` | mount | 子进程的挂载表独立 |
 | `CLONE_NEWUTS` | UTS | 主机名、域名独立 |
@@ -354,10 +357,15 @@ flags = SIGCHLD | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS |
 直接回收，父进程的 `waitpid` 只能得到 `ECHILD`，退出码也就永远丢失了。
 这是本项目开发过程中真实踩到的坑。
 
-**`CLONE_NEWNS` 为什么必须和 `CLONE_NEWUSER` 一起？** 单独的 mount 命名
-空间归属于宿主机的 user 命名空间。非特权进程进入后，挂载 procfs 会被拒绝
-（`EPERM`）。两者一起请求时，新的 mount 命名空间归属于新的 user 命名空间，
-权限模型才自洽。
+**为什么 `CLONE_NEWUSER` 要按 root 与否区分？** 非 root 时它是必需的：
+单独的 mount 命名空间归属于宿主机的 user 命名空间，非特权进程进入后挂
+procfs 会被拒绝（`EPERM`）；两者一起请求时，新的 mount 命名空间归属于新的
+user 命名空间，权限模型才自洽。
+
+用 root 运行时则相反：没有可映射的 UID，且跳过 user 命名空间可以让子进程
+保留完整的 capability 集合——只有这样才能跑真实的发行版镜像（`mknod`
+建设备节点、setuid 程序、正确的文件属主）。这正是 `make alpine-check` 在
+CI 里用 `sudo` 运行的原因。
 
 #### 建立同步管道
 
@@ -397,14 +405,15 @@ if (pid < 0)
 #### 写映射、设限额、放行
 
 ```c
-configure_userns(pid);
+if (!root_mode)
+	configure_userns(pid);
 configure_cgroups(pid, &c);
 close(sync_pipe[1]);
 ```
 
 三步顺序有讲究：
 
-1. 先写映射，子进程才能合法地转换身份；
+1. 先写映射（仅非 root 模式），子进程才能合法地转换身份；
 2. 再设 cgroup（必须在进程还没做重活之前）；
 3. 最后关闭写端——子进程从 `read` 返回 0，继续执行。
 
@@ -906,7 +915,7 @@ init.c 的 return
     │                    │ clone(...) ─────────────────>│ 阻塞读管道
     │                    │                              │
     │                    │ 写 uid_map / setgroups /     │
-    │                    │ gid_map                      │
+    │                    │ gid_map（仅非 root）         │
     │                    │ cgroup_limit()               │
     │                    │ close(管道写端) ────────────>│ 读到 EOF，放行
     │                    │                              │ sethostname()
@@ -931,10 +940,121 @@ init.c 的 return
 | --- | --- | --- |
 | 命名空间隔离 | 6 类 | 8 类（多 cgroup、time） |
 | 根文件系统 | 宿主目录 + pivot_root | overlayfs 分层镜像 |
-| 用户身份 | uid/gid 映射 | 同样的映射 + 辅助组、capabilities |
+| 用户身份 | uid/gid 映射（root 模式下跳过） | 同样的映射 + 辅助组、capabilities |
 | 安全 | 无 | seccomp、AppArmor/SELinux、能力位裁剪 |
 | 网络 | 仅 lo | veth + bridge + NAT + 端口映射 |
 | 资源 | cgroup v2 三项 | 完整 cgroup 控制 |
 | 镜像分发 | 无 | registry、内容寻址、签名 |
 
 看懂这张表，也就知道了“真正的容器引擎”还需要补哪些东西。
+
+---
+
+## 9. 辅助脚本
+
+C 代码之外，仓库里还有四个 shell 脚本，各司其职。
+
+### `scripts/check.sh`：迷你镜像自检
+
+```sh
+"$RUNTIME" run --rootfs "$ROOTFS" -- /init 7 >/dev/null || code=$?
+[ "$code" = 7 ] || { echo "FAIL: expected 7, got $code"; exit 1; }
+```
+
+用 `|| code=$?` 捕获非零退出码（`set -e` 下直接比较会中止脚本）。其余四项
+分别断言 PID 1、主机名隔离、宿主 `/home` 不可见、loopback 为 UP。
+
+### `scripts/fetch-alpine.sh`：获取真实发行版
+
+```sh
+BRANCH="v$(echo "$VERSION" | cut -d. -f1-2)"
+URL="${BASE}/${BRANCH}/releases/${ARCH}/${TARBALL}"
+```
+
+Alpine 的下载路径用**主次版本**（`v3.25`）而不是完整版本（`v3.25.0`），这是
+很容易写错的一处。
+
+```sh
+if [ "$VERSION" = "$PINNED_VERSION" ]; then
+	actual="$(sha256sum "$tmp/rootfs.tgz" | cut -d' ' -f1)"
+	if [ "$actual" != "$PINNED_SHA256" ]; then ...
+```
+
+默认版本固定校验和，防止下载被替换或损坏。
+
+```sh
+if [ "$(id -u)" = 0 ]; then
+	tar -xzf "$tmp/rootfs.tgz" -C "$DEST"
+else
+	tar -xzf "$tmp/rootfs.tgz" -C "$DEST" --no-same-owner --no-same-permissions
+```
+
+Alpine 的 tar 包里有设备节点和 setuid 程序。非特权解包无法创建这些内容，
+于是跳过属主与权限还原，其余文件照常可用。
+
+### `scripts/check-alpine.sh`：真实镜像自检
+
+```sh
+run() {
+	if [ "$(id -u)" = 0 ]; then
+		"$RUNTIME" "$@"
+	elif ... 能用免密提升权限; then
+		<提升权限命令> "$RUNTIME" "$@"
+	else
+		"$RUNTIME" "$@"
+	fi
+}
+```
+
+优先以管理员身份运行，因为只有 root 模式下容器内的 `mknod`、setuid 才真正
+可用；拿不到则回退到非特权模式，测试依然成立。
+
+### `scripts/make-release.sh`：打包
+
+```sh
+VERSION="${VERSION#v}"
+NAME="minictr-${VERSION}-x86_64"
+```
+
+把 tag 名（`v0.1.0`）去掉前导 `v`，组成产物名。产物包含运行时、迷你镜像、
+文档和自动生成的 `QUICKSTART.md`，最后输出 `.sha256` 校验文件。
+
+### Makefile 目标
+
+| 目标 | 作用 |
+| --- | --- |
+| `make` | 编译运行时与静态 init |
+| `make rootfs` | 把 init 装进 `rootfs/` |
+| `make demo` / `make check` | 迷你镜像运行与自检 |
+| `make alpine` | 下载真实 Alpine |
+| `make alpine-demo` / `make alpine-check` | 真实镜像运行与自检 |
+| `make release` | 生成 `dist/` 下的发布包 |
+
+---
+
+## 10. CI 为什么会红，以及怎么修
+
+第一次推送后 GitHub Actions 失败了：
+
+```
+minictr: sethostname: Operation not permitted
+FAIL: expected 7, got 1
+```
+
+排查过程值得记录：
+
+1. 在 runner 上打印环境，发现
+   `kernel.apparmor_restrict_unprivileged_userns = 1`；
+2. 逐个测试 `unshare` 的每种命名空间，全部报
+   `write failed /proc/self/uid_map: Operation not permitted`；
+3. 结论：**托管 runner 不允许非特权 user namespace**，与本地 WSL2 不同；
+4. 但检查发现 runner 有免密的管理员权限。
+
+所以修复分两步：
+
+* **实现 root 模式**：检测到 `geteuid() == 0` 时不请求 `CLONE_NEWUSER`，
+  也不写映射，子进程直接继承完整 capability；
+* **CI 用管理员身份跑测试**，并通过 `--preserve-env=PATH` 让 `cc` 仍在 PATH
+  里。
+
+这样一来同一个二进制在两种环境下都能工作，CI 也真的在跑容器而不是跳过。

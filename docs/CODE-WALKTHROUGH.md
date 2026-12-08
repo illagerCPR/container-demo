@@ -288,14 +288,17 @@ Only the `run` subcommand exists.
 #### Choosing namespaces
 
 ```c
-flags = SIGCHLD | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS |
-	CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNET;
+flags = SIGCHLD | CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS |
+	CLONE_NEWIPC | CLONE_NEWNET;
+root_mode = (geteuid() == 0);
+if (!root_mode)
+	flags |= CLONE_NEWUSER;
 ```
 
 | Flag | Namespace | Effect |
 | --- | --- | --- |
 | `SIGCHLD` | (not a namespace) | make the child waitable after it exits |
-| `CLONE_NEWUSER` | user | independent UID/GID mapping |
+| `CLONE_NEWUSER` | user | independent UID/GID mapping (non-root only) |
 | `CLONE_NEWPID` | PID | the child becomes PID 1 |
 | `CLONE_NEWNS` | mount | independent mount table |
 | `CLONE_NEWUTS` | UTS | independent hostname/domain name |
@@ -308,11 +311,15 @@ for the child and reaps it automatically, so `waitpid(2)` can only return
 `ECHILD` and the exit status is lost. This was a real bug hit while building
 this demo.
 
-**Why must `CLONE_NEWNS` come with `CLONE_NEWUSER`?** A mount namespace created
-without a new user namespace belongs to the host's user namespace. An
+**Why is `CLONE_NEWUSER` conditional?** Without root it is essential: a mount
+namespace created alone belongs to the host's user namespace, and an
 unprivileged process inside it may not mount procfs (`EPERM`). Requesting both
-together makes the new mount namespace owned by the new user namespace, and the
-permission model becomes consistent.
+together makes the new mount namespace owned by the new user namespace.
+
+As root the trade-off flips: there is no UID to map, and skipping the user
+namespace leaves the child with the full capability set. That is what a real
+distribution image needs — `mknod` for device nodes, setuid binaries, correct
+file owners. It is also why CI runs the Alpine test through `sudo`.
 
 #### The synchronisation pipe
 
@@ -352,13 +359,14 @@ waits for the child, so it never is.
 #### Map, limit, release
 
 ```c
-configure_userns(pid);
+if (!root_mode)
+	configure_userns(pid);
 configure_cgroups(pid, &c);
 close(sync_pipe[1]);
 ```
 
-The order matters: mapping first (so the child may become UID 0), limits second
-(while it has done no real work), release last.
+The order matters: mapping first (only outside root mode, so the child may
+become UID 0), limits second (while it has done no real work), release last.
 
 The child also holds a copy of the write end, so it must close its own copy
 before reading — otherwise the pipe never reaches EOF. That is handled in
@@ -761,7 +769,7 @@ host shell          minictr (parent)           cloned child (container PID 1)
     │                    │ pipe()                       │
     │                    │ clone(...) ─────────────────>│ blocks on the pipe
     │                    │ write uid_map/setgroups/     │
-    │                    │ gid_map, set up cgroup       │
+    │                    │ gid_map (non-root only)      │
     │                    │ close(write end) ───────────>│ EOF, continue
     │                    │                              │ sethostname()
     │                    │                              │ mount(MS_PRIVATE)
@@ -784,7 +792,7 @@ host shell          minictr (parent)           cloned child (container PID 1)
 | --- | --- | --- |
 | Namespace isolation | 6 types | 8 types (plus cgroup and time) |
 | Root filesystem | host directory + pivot_root | layered overlayfs image |
-| Identity | uid/gid mapping | mapping plus supplementary groups, capabilities |
+| Identity | uid/gid mapping (skipped as root) | mapping plus supplementary groups, capabilities |
 | Security | none | seccomp, AppArmor/SELinux, capability dropping |
 | Networking | `lo` only | veth + bridge + NAT + port publishing |
 | Resources | three cgroup v2 knobs | the full cgroup surface |
@@ -792,3 +800,122 @@ host shell          minictr (parent)           cloned child (container PID 1)
 
 Understanding this table is understanding what a "real" container engine still
 has to add.
+
+---
+
+## 9. The helper scripts
+
+Four shell scripts sit around the C code.
+
+### `scripts/check.sh` — self-test for the tiny image
+
+```sh
+"$RUNTIME" run --rootfs "$ROOTFS" -- /init 7 >/dev/null || code=$?
+[ "$code" = 7 ] || { echo "FAIL: expected 7, got $code"; exit 1; }
+```
+
+`|| code=$?` captures a non-zero status; with `set -e` a bare comparison would
+abort the script instead. The other cases assert PID 1, hostname isolation, an
+invisible host `/home`, and an UP loopback.
+
+### `scripts/fetch-alpine.sh` — fetch a real distribution
+
+```sh
+BRANCH="v$(echo "$VERSION" | cut -d. -f1-2)"
+URL="${BASE}/${BRANCH}/releases/${ARCH}/${TARBALL}"
+```
+
+Alpine publishes releases under the **major.minor** branch (`v3.25`), not the
+full version (`v3.25.0`). Getting this wrong yields a 404.
+
+```sh
+if [ "$VERSION" = "$PINNED_VERSION" ]; then
+	actual="$(sha256sum "$tmp/rootfs.tgz" | cut -d' ' -f1)"
+	if [ "$actual" != "$PINNED_SHA256" ]; then ...
+```
+
+The default version has a pinned checksum so a corrupted or substituted
+download fails loudly.
+
+```sh
+if [ "$(id -u)" = 0 ]; then
+	tar -xzf "$tmp/rootfs.tgz" -C "$DEST"
+else
+	tar -xzf "$tmp/rootfs.tgz" -C "$DEST" --no-same-owner --no-same-permissions
+```
+
+The Alpine tarball contains device nodes and setuid binaries. An unprivileged
+unpack cannot create those, so ownership and mode restoration is skipped and
+the rest of the tree still works for the demo.
+
+### `scripts/check-alpine.sh` — self-test against the real image
+
+```sh
+run() {
+	if [ "$(id -u)" = 0 ]; then
+		"$RUNTIME" "$@"
+	elif ... passwordless escalation works; then
+		<escalated command> "$RUNTIME" "$@"
+	else
+		"$RUNTIME" "$@"
+	fi
+}
+```
+
+Running privileged is preferred because inside root mode `mknod` and setuid
+binaries genuinely work; without it the script falls back to the unprivileged
+path and the assertions still hold.
+
+### `scripts/make-release.sh` — packaging
+
+```sh
+VERSION="${VERSION#v}"
+NAME="minictr-${VERSION}-x86_64"
+```
+
+The tag name (`v0.1.0`) loses its leading `v` to form the artifact name. The
+archive holds the runtime, the tiny image, the docs and a generated
+`QUICKSTART.md`, plus a `.sha256` checksum file.
+
+### Makefile targets
+
+| Target | Purpose |
+| --- | --- |
+| `make` | build the runtime and the static init |
+| `make rootfs` | install the init into `rootfs/` |
+| `make demo` / `make check` | run and test the tiny image |
+| `make alpine` | download the real Alpine rootfs |
+| `make alpine-demo` / `make alpine-check` | run and test the real image |
+| `make release` | build the archives under `dist/` |
+
+---
+
+## 10. Why CI was red, and how it was fixed
+
+The first push failed in GitHub Actions with:
+
+```
+minictr: sethostname: Operation not permitted
+FAIL: expected 7, got 1
+```
+
+The investigation, worth recording:
+
+1. print the environment on the runner — it reports
+   `kernel.apparmor_restrict_unprivileged_userns = 1`;
+2. try every namespace individually with `unshare` — all of them fail with
+   `write failed /proc/self/uid_map: Operation not permitted`;
+3. conclusion: **hosted runners disallow unprivileged user namespaces**,
+   unlike the local WSL2 setup;
+4. but the runner does grant passwordless administrator rights.
+
+So the fix has two halves:
+
+* **root mode in the runtime**: when `geteuid() == 0`, do not request
+  `CLONE_NEWUSER` and do not write any mapping; the child simply keeps the full
+  capability set;
+* **CI runs the tests with administrator rights**, passing `--preserve-env=PATH`
+  so `cc` stays on `PATH`.
+
+One binary, two environments, and CI genuinely runs containers instead of
+skipping them.

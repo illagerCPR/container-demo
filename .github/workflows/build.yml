@@ -2,24 +2,49 @@ name: build
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    # The demo needs a kernel with user namespaces; GitHub's Ubuntu runners have
-    # them enabled, so the full self-test can run here.
+    name: build and test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Install toolchain
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential
 
-      - name: Build
-        run: make
+      - name: Build (warnings are errors)
+        run: make CFLAGS="-O2 -g -Wall -Wextra -Werror"
 
-      - name: Build root filesystem
+      - name: Build the tiny root filesystem
         run: make rootfs
 
-      - name: Self-test
-        run: make check
+      # GitHub's hosted runners set kernel.apparmor_restrict_unprivileged_userns=1,
+      # so an unprivileged user namespace cannot even map its own UID there.
+      # The runner does have passwordless sudo, which is also the honest way to
+      # run this demo (root mode keeps the full capability set). The runtime
+      # detects it automatically.
+      - name: Self-test (tiny image)
+        run: sudo --preserve-env=PATH make check
+
+      - name: Fetch Alpine root filesystem
+        run: ./scripts/fetch-alpine.sh
+
+      - name: Self-test (real Alpine)
+        run: sudo --preserve-env=PATH make alpine-check
+
+      - name: Build release archive
+        run: VERSION="0.0.0-ci" ./scripts/make-release.sh
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: minictr-ci
+          path: dist/*.tar.gz
+          if-no-files-found: error
