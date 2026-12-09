@@ -47,8 +47,10 @@ jobs:
 
       - name: Self-test (custom rootfs archive)
         run: |
+          export MINICTR_IMAGE_DIR="${GITHUB_WORKSPACE}/.images"
           tar -czf "${RUNNER_TEMP}/custom.tar.gz" -C ./rootfs init
-          ./build/minictr run --image "${RUNNER_TEMP}/custom.tar.gz" -- /init 0
+          sudo --preserve-env=PATH,MINICTR_IMAGE_DIR \
+            ./build/minictr run --image "${RUNNER_TEMP}/custom.tar.gz" -- /init 0
 
       - name: Build release archive
         run: VERSION="0.0.0-ci" ./scripts/make-release.sh
