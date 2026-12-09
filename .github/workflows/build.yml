@@ -40,7 +40,7 @@ jobs:
           ./build/minictr pull ubuntu:24.04.5
           ./build/minictr images
 
-      - name: Self-test (real images: Alpine + Ubuntu)
+      - name: "Self-test (real images: Alpine + Ubuntu)"
         run: |
           export MINICTR_IMAGE_DIR="${GITHUB_WORKSPACE}/.images"
           sudo --preserve-env=PATH,MINICTR_IMAGE_DIR make image-check
