@@ -8,14 +8,13 @@ BUILD   := build
 ROOTFS  := rootfs
 
 # A real distribution image, downloaded by `make alpine`.
-ALPINE  := alpine
 ALPINE_VERSION ?= 3.25.0
 
 RUNTIME := $(BUILD)/minictr
 INIT    := $(BUILD)/init
 
 # Object files for the runtime, derived from the source list.
-RUNTIME_SRC := src/main.c src/container.c src/netns.c src/cgroup.c
+RUNTIME_SRC := src/main.c src/container.c src/netns.c src/cgroup.c src/image.c
 RUNTIME_OBJ := $(RUNTIME_SRC:src/%.c=$(BUILD)/%.o)
 
 .PHONY: all clean rootfs demo check alpine alpine-demo alpine-check release
@@ -49,15 +48,19 @@ check: all rootfs
 # Download a genuine Alpine Linux filesystem and run a real distro inside the
 # container. `sudo` is used for the run because a full image is far more useful
 # with real capabilities (setuid binaries, device nodes, correct file owners).
+# `minictr pull` downloads and unpacks the image into the cache; `--image`
+# then starts it without repeating the work.
+ALPINE_REF := alpine:$(ALPINE_VERSION)
+
 alpine: all
-	./scripts/fetch-alpine.sh $(ALPINE_VERSION)
+	./$(RUNTIME) pull $(ALPINE_REF)
 
-alpine-demo: alpine
-	./$(RUNTIME) run --rootfs ./$(ALPINE) --hostname alpine -- /bin/sh -c \
-		'cat /etc/alpine-release; echo "PID $$PPID"; id'
+alpine-demo: all
+	./$(RUNTIME) run --image $(ALPINE_REF) --hostname alpine -- /bin/sh -c \
+		'cat /etc/alpine-release; id'
 
-alpine-check: alpine
-	@sh scripts/check-alpine.sh ./$(RUNTIME) ./$(ALPINE)
+alpine-check: all
+	@sh scripts/check-alpine.sh ./$(RUNTIME) $(ALPINE_REF)
 
 # Build a distributable tarball with the runtime and its own tiny init image.
 release: all rootfs

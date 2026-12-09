@@ -118,17 +118,25 @@ static void configure_userns(pid_t pid)
 static void usage(void)
 {
 	fprintf(stderr,
-		"usage: minictr run --rootfs DIR [options] -- CMD [ARG...]\n"
+		"usage: minictr run (--rootfs DIR | --image REF) [options] -- CMD [ARG...]\n"
+		"       minictr pull REF\n"
 		"\n"
 		"options:\n"
-		"  --rootfs DIR      directory used as the container root (required)\n"
+		"  --rootfs DIR      directory used as the container root\n"
+		"  --image REF       named image, downloaded on first use (e.g. alpine,\n"
+		"                    alpine:3.25.0). One of --rootfs/--image is required\n"
 		"  --hostname NAME   hostname inside the UTS namespace (default: minictr)\n"
 		"  --memory MiB      memory limit via cgroup v2 (default: unlimited)\n"
 		"  --pids N          process limit via cgroup v2 (default: unlimited)\n"
 		"  --cpu PERCENT     CPU quota in percent of one core (default: unlimited)\n"
 		"\n"
-		"example:\n"
-		"  sudo minictr run --rootfs ./rootfs --hostname demo -- /init\n");
+		"images are cached under $MINICTR_IMAGE_DIR, $XDG_CACHE_HOME/minictr/images\n"
+		"or ~/.cache/minictr/images, in that order.\n"
+		"\n"
+		"examples:\n"
+		"  minictr run --rootfs ./rootfs --hostname demo -- /init\n"
+		"  minictr run --image alpine -- /bin/sh\n"
+		"  minictr pull alpine:3.25.0\n");
 	exit(2);
 }
 
@@ -136,6 +144,7 @@ static void parse_args(int argc, char **argv, struct container *c)
 {
 	int i;
 	int have_rootfs = 0;
+	int have_image = 0;
 
 	memset(c, 0, sizeof(*c));
 	c->hostname = "minictr";
@@ -147,6 +156,9 @@ static void parse_args(int argc, char **argv, struct container *c)
 		} else if (strcmp(argv[i], "--rootfs") == 0 && i + 1 < argc) {
 			c->rootfs = argv[++i];
 			have_rootfs = 1;
+		} else if (strcmp(argv[i], "--image") == 0 && i + 1 < argc) {
+			c->image = argv[++i];
+			have_image = 1;
 		} else if (strcmp(argv[i], "--hostname") == 0 && i + 1 < argc) {
 			c->hostname = argv[++i];
 		} else if (strcmp(argv[i], "--memory") == 0 && i + 1 < argc) {
@@ -160,7 +172,11 @@ static void parse_args(int argc, char **argv, struct container *c)
 		}
 	}
 
-	if (!have_rootfs)
+	if (have_rootfs && have_image) {
+		fprintf(stderr, "minictr: --rootfs and --image are mutually exclusive\n");
+		exit(2);
+	}
+	if (!have_rootfs && !have_image)
 		usage();
 	if (i >= argc)
 		usage(); /* no command after "--" */
@@ -181,10 +197,30 @@ int main(int argc, char **argv)
 	/* Read end of the parent->child gate; the child inherits this global. */
 	sync_fd = -1;
 
-	if (argc < 2 || strcmp(argv[1], "run") != 0)
+	if (argc < 2)
+		usage();
+
+	/* "pull" only populates the image cache; it never starts a container. */
+	if (strcmp(argv[1], "pull") == 0) {
+		char *path;
+
+		if (argc < 3)
+			usage();
+		path = image_resolve(argv[2]);
+		printf("%s\n", path);
+		free(path);
+		return 0;
+	}
+
+	if (strcmp(argv[1], "run") != 0)
 		usage();
 
 	parse_args(argc, argv, &c);
+
+	/* A named image is resolved (and cached) before anything is cloned. */
+	if (c.image != NULL)
+		c.rootfs = image_resolve(c.image);
+
 	drop_setgroups_permission();
 
 	/*

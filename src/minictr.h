@@ -22,6 +22,7 @@ void die_errno(const char *msg);
 /* One complete description of a container run, filled in from the CLI. */
 struct container {
 	char *rootfs;    /* host path used as the container's root filesystem */
+	char *image;     /* named image to resolve into rootfs, or NULL */
 	char *hostname;  /* UTS namespace hostname */
 	char **argv;     /* command to run inside the container, argv[0] first */
 	int   mem_mb;    /* cgroup v2 memory.max limit in MiB, 0 = unlimited */
@@ -50,5 +51,12 @@ void cgroup_release(pid_t pid);
 
 /* container.c: PID 1 bootstrap; never returns on success. */
 int container_child(void *arg);
+
+/*
+ * image.c: turn "alpine:3.25.0" into a cached directory holding a ready root
+ * filesystem, downloading and unpacking it on first use. Returns a malloc'ed
+ * path the caller owns.
+ */
+char *image_resolve(const char *ref);
 
 #endif /* MINICTR_H */

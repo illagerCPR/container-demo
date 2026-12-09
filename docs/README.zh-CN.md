@@ -33,7 +33,48 @@ runc——整个运行时直接建立在 `clone(2)`、`mount(2)`、`pivot_root(2
 ## 环境要求
 
 * Linux 5.11 及以上，开启 cgroup v2 统一层级（已在 WSL2、内核 6.18 上测试）
-* `gcc` 与 `make`，不需要安装任何其他软件包
+* 从源码构建需要 `gcc` 与 `make`；**直接使用发布版二进制则不需要编译器**
+* `--image` 模式会调用 `curl`（没有就用 `wget`）与 `tar`，主流发行版都自带
+
+## 使用发布版（无需编译）
+
+每个版本都会发布 x86_64 压缩包，下载解压即可运行：
+
+```console
+# 1. 从 Release 页面下载两个文件
+$ curl -fLO https://github.com/illagerCPR/container-demo/releases/latest/download/minictr-0.1.1-x86_64.tar.gz
+$ curl -fLO https://github.com/illagerCPR/container-demo/releases/latest/download/minictr-0.1.1-x86_64.tar.gz.sha256
+
+# 2. 校验并解压
+$ sha256sum -c minictr-0.1.1-x86_64.tar.gz.sha256
+minictr-0.1.1-x86_64.tar.gz: OK
+$ tar -xzf minictr-0.1.1-x86_64.tar.gz
+$ cd minictr-0.1.1-x86_64
+```
+
+压缩包内容：
+
+| 路径 | 说明 |
+| ---- | ---- |
+| `minictr` | 运行时本体 |
+| `init` / `rootfs/` | 约 30 行的 PID 1 与启动它的迷你镜像 |
+| `docs/` | 使用说明与逐行讲解 |
+| `QUICKSTART.md` | 下面三条命令 |
+
+```console
+# 跑自带的迷你镜像
+$ ./minictr run --rootfs ./rootfs --hostname demo -- /init 0
+
+# 退出码穿过命名空间回到宿主机
+$ ./minictr run --rootfs ./rootfs -- /init 7 ; echo $?
+7
+
+# 跑真实 Alpine，首次使用自动下载
+$ ./minictr run --image alpine -- /bin/sh
+```
+
+二进制可任意搬动，无需安装。用 root（例如 `sudo ./minictr ...`）运行时容器内
+拥有完整 capability，真实发行版镜像需要这一点。
 
 ## 构建与运行
 
@@ -65,14 +106,19 @@ exiting with   : 0
 ## 用法
 
 ```
-minictr run --rootfs DIR [选项] -- 命令 [参数...]
+minictr run (--rootfs DIR | --image REF) [选项] -- 命令 [参数...]
+minictr pull REF
 
-  --rootfs DIR      作为容器根目录的路径（必填）
+  --rootfs DIR      作为容器根目录的路径
+  --image REF       命名镜像，首次使用自动下载（alpine、alpine:3.25.0）
   --hostname NAME   UTS 命名空间内的主机名（默认 minictr）
   --memory MiB      通过 cgroup v2 限制内存（默认不限）
   --pids N          通过 cgroup v2 限制进程数（默认不限）
   --cpu PERCENT     CPU 配额，单核百分比（默认不限）
 ```
+
+`--rootfs` 与 `--image` 必须二选一。`minictr pull` 只填充镜像缓存，适合 CI
+或希望把下载与启动分开的场合。
 
 可以试试：
 
@@ -85,23 +131,24 @@ $ ./build/minictr run --rootfs ./rootfs -- /init 7 ; echo "宿主机看到 $?"
 # 宿主机文件系统不可见：容器里只有 /init、/proc 和根目录
 $ ./build/minictr run --rootfs ./rootfs -- /init
 
-# 资源限制（创建 cgroup 需要 sudo）
+# 命名镜像只下载一次，之后走缓存
+$ ./build/minictr pull alpine
+$ ./build/minictr run --image alpine -- /bin/sh
+
+# 资源限制（创建 cgroup 需要 root）
 $ sudo ./build/minictr run --rootfs ./rootfs --memory 32 --pids 16 -- /init
 ```
 
 ## 跑一个真实发行版：Alpine
 
-`rootfs/` 里的迷你镜像只是占位符。想看真实的 Linux 用户态在容器里启动，
-就下载 Alpine 官方的 minirootfs：
+`rootfs/` 里的迷你镜像只是占位符。运行时可以自己下载 Alpine 官方 minirootfs
+并把它当作容器根目录：
 
 ```console
-$ make alpine          # 下载并解包到 ./alpine（校验 SHA-256）
-$ make alpine-demo     # 在 Alpine 里启动 /bin/sh
-$ make alpine-check    # 针对真实镜像跑五项断言
-```
-
-```console
-$ sudo ./build/minictr run --rootfs ./alpine --hostname alpine -- /bin/sh
+$ ./build/minictr run --image alpine -- /bin/sh
+minictr: downloading https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-minirootfs-3.25.0-x86_64.tar.gz
+minictr: checksum ok
+minictr: image alpine:3.25.0 ready at ~/.cache/minictr/images/alpine-3.25.0-x86_64
 / # cat /etc/alpine-release
 3.25.0
 / # ps aux
@@ -110,8 +157,40 @@ PID   USER     TIME  COMMAND
 / # ls /home                          <- 宿主机的 /home 不在这里
 ```
 
-用 root 运行是值得的：此时运行时会跳过 user 命名空间，setuid 程序与设备节点
-的表现和真机一致。不用 root 也能跑，只是调用者的 UID 被映射成容器内的 root。
+Makefile 里是同一件事的封装：
+
+```console
+$ make alpine          # minictr pull alpine:3.25.0
+$ make alpine-demo     # minictr run --image alpine:3.25.0 -- /bin/sh
+$ make alpine-check    # 针对真实镜像跑六项断言
+```
+
+### 镜像缓存规则
+
+| 项目 | 取值 |
+| ---- | ---- |
+| 引用写法 | `alpine`、`alpine:3.25.0`（`latest` 指向固定版本） |
+| 缓存位置 | `$MINICTR_IMAGE_DIR`，否则 `$XDG_CACHE_HOME/minictr/images`，再否则 `~/.cache/minictr/images` |
+| 缓存内容 | `alpine-<版本>-<架构>/`（根文件系统）与 `alpine-<版本>-<架构>.tgz` |
+| 完整性 | 按版本与架构固定 SHA-256；不匹配则中止并删除下载文件 |
+| 重新下载 | 删掉 `.tgz`（或整个缓存目录）后重新 pull |
+
+下载使用 `curl`，没有则回退 `wget`；解包使用 `tar`。下载先写临时文件名、完成
+后才改名，解包也在临时目录中进行再整体改名，因此中途失败不会留下“看起来
+完整”的半截镜像。
+
+## root 与普通用户模式
+
+两种都能跑，区别在于容器内能做什么：
+
+| | 普通用户 | root |
+| --- | --- | --- |
+| user 命名空间 | 创建，UID 0 映射到你 | 跳过 |
+| 容器内 capability | 无 | 完整集合 |
+| setuid 程序、`mknod` | 不可用 | 正常 |
+| Alpine 镜像 | 跑 shell 和普通工具可用 | 功能完整 |
+
+运行时会检测 `geteuid() == 0` 自动切换，不需要记参数。
 
 ## 五步看懂它
 

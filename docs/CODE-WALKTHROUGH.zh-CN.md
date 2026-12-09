@@ -322,13 +322,29 @@ int child_reaped = 0;
 时的路径不会用到未初始化的值。
 
 ```c
-if (argc < 2 || strcmp(argv[1], "run") != 0)
+if (strcmp(argv[1], "pull") == 0) {
+	char *path = image_resolve(argv[2]);
+	printf("%s\n", path);
+	free(path);
+	return 0;
+}
+if (strcmp(argv[1], "run") != 0)
 	usage();
+
 parse_args(argc, argv, &c);
+
+/* 命名镜像在 clone 之前解析成目录，缓存命中时几乎零开销 */
+if (c.image != NULL)
+	c.rootfs = image_resolve(c.image);
+
 drop_setgroups_permission();
 ```
 
-只支持 `run` 子命令。解析完参数后处理 user namespace 的前置条件。
+两个子命令：`pull` 只填充缓存并打印目录；`run` 接受 `--rootfs` 或 `--image`。
+把镜像解析放在 `clone` **之前**，命名空间那部分代码就完全不必知道根目录
+从哪来——`container_child` 运行时，`c->rootfs` 永远只是一个普通路径。
+
+`parse_args` 会拒绝同时给出两者，因为无法判断该以哪个为准。
 
 #### 选择命名空间
 
@@ -805,7 +821,137 @@ for (int i = 0; i < 50; i++) {
 
 ---
 
-## 6. `src/init.c`（约 110 行）
+## 6. `src/image.c`（约 400 行）
+
+命名镜像。这个文件完全不碰命名空间——轮到它时，问题只是“把
+`alpine:3.25.0` 变成磁盘上的一个目录”。
+
+```c
+static const struct pinned_image {
+	const char *name;
+	const char *version;
+	const char *arch;
+	const char *sha256;
+} pinned[] = {
+	{"alpine", "3.25.0", "x86_64",
+	 "2ca566adec81d9e0002c2a50366c3a139236bfc9b5763165fd02809613bab568"},
+};
+```
+
+一张可信归档表。不在表里的组合也能下载，只是会提醒用户无法校验。
+
+```c
+static void path_printf(char *out, size_t outlen, const char *fmt, ...)
+{
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = vsnprintf(out, outlen, fmt, ap);
+	va_end(ap);
+	if (n < 0 || (size_t)n >= outlen)
+		die("image cache path too long");
+}
+```
+
+`snprintf` 的薄封装，把截断当成致命错误。用 `PATH_MAX` 做基底再拼后缀，正是
+最容易发生静默截断的地方，而截断后的路径会指向错误的目录。
+
+```c
+static int run_program(char *const argv[])
+{
+	pid_t pid = fork();
+	if (pid == 0) {
+		execvp(argv[0], argv);
+		_exit(127);   /* shell 约定：命令不存在 */
+	}
+	...
+}
+```
+
+`curl`/`wget`/`tar` 都只是普通进程，`execvp` 会搜索 `PATH`，所以用的是用户
+自己装的那份工具。退出码 127 是子进程表达“这个程序不存在”的方式，调用方
+据此区分“工具缺失”和“工具执行失败”。
+
+```c
+static void parse_ref(const char *ref, ...)
+{
+	const char *colon = strchr(ref, ':');
+	if (colon == NULL) { name = ref; version = 默认版本; }
+	else { name = 冒号前; version = 冒号后; }
+}
+```
+
+`alpine` 与 `alpine:3.25.0` 都可用；`latest` 被映射到固定版本，这样校验和才
+有意义。
+
+```c
+static void cache_root(char *out, size_t outlen)
+{
+	const char *env = getenv("MINICTR_IMAGE_DIR");
+	const char *xdg = getenv("XDG_CACHE_HOME");
+	const char *home = getenv("HOME");
+	...
+}
+```
+
+缓存优先级：显式变量 → XDG 缓存 → `~/.cache` → `/tmp`。显式变量的意义在于
+让“普通用户 pull、root 运行”共享同一份缓存。
+
+```c
+static void branch_of(const char *version, char *out, size_t outlen)
+```
+
+Alpine 的发布路径是 `v3.25` 而不是 `v3.25.0`。去掉补丁号只是几行字符串操作，
+却决定了 URL 是能下载还是 404。
+
+```c
+static void download(const char *url, const char *dest)
+{
+	rc = run_program(curl);
+	if (rc == 0) return;
+	if (rc != 127) die("download failed (curl)");
+	rc = run_program(wget);
+	if (rc == 127) die("neither curl nor wget is installed ...");
+	...
+}
+```
+
+先试 `curl`，失败回退 `wget`；两个都没有时明确说清缺什么——这是整个程序唯一
+的外部依赖。
+
+```c
+	if (strcmp(digest, expected) != 0) {
+		unlink(file);
+		die("refusing to use a corrupted image");
+	}
+```
+
+校验和不匹配的归档会立即删除，于是重试会重新下载，而不是永远卡在一条被污染
+的缓存项上。
+
+```c
+	run_program(geteuid() == 0 ? root_tar : user_tar);
+```
+
+归档里有设备节点和 setuid 程序。只有 root 能重建它们；普通用户解包时 `tar`
+会对这些条目报错并继续，对演示来说完全够用。
+
+```c
+	path_printf(staging, sizeof(staging), "%s.tmp.%d", dir, (int)getpid());
+	if (unpack(archive, staging) < 0) die("image extraction failed");
+	if (rename(staging, dir) < 0) die_errno("rename image into place");
+```
+
+解包先在临时目录进行，完成后整体改名。中途失败因此不会留下一个“看起来像
+有效缓存”的目录。
+
+镜像是否可用，以 `stat(dir/bin/busybox)` 判定：有没有可用的用户态才是标准，
+而不是 `tar` 的退出码。
+
+---
+
+## 7. `src/init.c`（约 110 行）
 
 这是容器里的 PID 1，也就是 `rootfs/init`。它不属于运行时，而属于“镜像”。
 
@@ -903,7 +1049,7 @@ init.c 的 return
 
 ---
 
-## 7. 一次运行的完整时序
+## 8. 一次运行的完整时序
 
 ```
 宿主 shell          minictr(父)               clone 出的子进程(容器 PID 1)
@@ -934,7 +1080,7 @@ init.c 的 return
 
 ---
 
-## 8. 与真实容器运行时的差距
+## 9. 与真实容器运行时的差距
 
 | 能力 | minictr | Docker / runc |
 | --- | --- | --- |
@@ -950,9 +1096,9 @@ init.c 的 return
 
 ---
 
-## 9. 辅助脚本
+## 10. 辅助脚本
 
-C 代码之外，仓库里还有四个 shell 脚本，各司其职。
+C 代码之外，仓库里还有三个 shell 脚本，各司其职。
 
 ### `scripts/check.sh`：迷你镜像自检
 
@@ -963,34 +1109,6 @@ C 代码之外，仓库里还有四个 shell 脚本，各司其职。
 
 用 `|| code=$?` 捕获非零退出码（`set -e` 下直接比较会中止脚本）。其余四项
 分别断言 PID 1、主机名隔离、宿主 `/home` 不可见、loopback 为 UP。
-
-### `scripts/fetch-alpine.sh`：获取真实发行版
-
-```sh
-BRANCH="v$(echo "$VERSION" | cut -d. -f1-2)"
-URL="${BASE}/${BRANCH}/releases/${ARCH}/${TARBALL}"
-```
-
-Alpine 的下载路径用**主次版本**（`v3.25`）而不是完整版本（`v3.25.0`），这是
-很容易写错的一处。
-
-```sh
-if [ "$VERSION" = "$PINNED_VERSION" ]; then
-	actual="$(sha256sum "$tmp/rootfs.tgz" | cut -d' ' -f1)"
-	if [ "$actual" != "$PINNED_SHA256" ]; then ...
-```
-
-默认版本固定校验和，防止下载被替换或损坏。
-
-```sh
-if [ "$(id -u)" = 0 ]; then
-	tar -xzf "$tmp/rootfs.tgz" -C "$DEST"
-else
-	tar -xzf "$tmp/rootfs.tgz" -C "$DEST" --no-same-owner --no-same-permissions
-```
-
-Alpine 的 tar 包里有设备节点和 setuid 程序。非特权解包无法创建这些内容，
-于是跳过属主与权限还原，其余文件照常可用。
 
 ### `scripts/check-alpine.sh`：真实镜像自检
 
@@ -1026,13 +1144,13 @@ NAME="minictr-${VERSION}-x86_64"
 | `make` | 编译运行时与静态 init |
 | `make rootfs` | 把 init 装进 `rootfs/` |
 | `make demo` / `make check` | 迷你镜像运行与自检 |
-| `make alpine` | 下载真实 Alpine |
+| `make alpine` | `minictr pull alpine:<版本>` 到缓存 |
 | `make alpine-demo` / `make alpine-check` | 真实镜像运行与自检 |
 | `make release` | 生成 `dist/` 下的发布包 |
 
 ---
 
-## 10. CI 为什么会红，以及怎么修
+## 11. CI 为什么会红，以及怎么修
 
 第一次推送后 GitHub Actions 失败了：
 

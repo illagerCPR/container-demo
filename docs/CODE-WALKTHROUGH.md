@@ -277,13 +277,30 @@ int child_reaped = 0;
 never read uninitialised memory.
 
 ```c
-if (argc < 2 || strcmp(argv[1], "run") != 0)
+if (strcmp(argv[1], "pull") == 0) {
+	char *path = image_resolve(argv[2]);
+	printf("%s\n", path);
+	free(path);
+	return 0;
+}
+if (strcmp(argv[1], "run") != 0)
 	usage();
+
 parse_args(argc, argv, &c);
+
+/* A named image is resolved (and cached) before anything is cloned. */
+if (c.image != NULL)
+	c.rootfs = image_resolve(c.image);
+
 drop_setgroups_permission();
 ```
 
-Only the `run` subcommand exists.
+Two subcommands: `pull` only fills the cache and prints the directory, while
+`run` accepts either `--rootfs` or `--image`. Resolving the image **before**
+`clone` keeps the namespace code unaware of where the root came from — by the
+time `container_child` runs, `c->rootfs` is always a plain path.
+
+`parse_args` rejects giving both, since it is never clear which one should win.
 
 #### Choosing namespaces
 
@@ -684,7 +701,142 @@ After the container exits, the kernel may need a moment to drain the group, so
 
 ---
 
-## 6. `src/init.c`
+## 6. `src/image.c`
+
+Named images. This file never touches namespaces — by the time it runs, the
+problem is simply "turn `alpine:3.25.0` into a directory".
+
+```c
+static const struct pinned_image {
+	const char *name;
+	const char *version;
+	const char *arch;
+	const char *sha256;
+} pinned[] = {
+	{"alpine", "3.25.0", "x86_64",
+	 "2ca566adec81d9e0002c2a50366c3a139236bfc9b5763165fd02809613bab568"},
+};
+```
+
+A small table of trusted archives. Anything not in it can still be fetched, but
+the user is warned that it could not be verified.
+
+```c
+static void path_printf(char *out, size_t outlen, const char *fmt, ...)
+{
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = vsnprintf(out, outlen, fmt, ap);
+	va_end(ap);
+	if (n < 0 || (size_t)n >= outlen)
+		die("image cache path too long");
+}
+```
+
+A thin `snprintf` wrapper that treats truncation as fatal. Building paths from
+a `PATH_MAX` base plus suffixes is exactly where silent truncation would
+otherwise hide, and a truncated path would point at the wrong directory.
+
+```c
+static int run_program(char *const argv[])
+{
+	pid_t pid = fork();
+	if (pid == 0) {
+		execvp(argv[0], argv);
+		_exit(127);   /* the shell convention for "not found" */
+	}
+	...
+}
+```
+
+`curl`/`wget`/`tar` are ordinary processes; `execvp` searches `PATH` so the
+user's own tools are used. Exit code 127 is how the child reports "the program
+does not exist", which the caller distinguishes from "the program failed".
+
+```c
+static void parse_ref(const char *ref, char *name, ...)
+{
+	const char *colon = strchr(ref, ':');
+	if (colon == NULL) { name = ref; version = DEFAULT; }
+	else { name = before colon; version = after colon; }
+}
+```
+
+`alpine` and `alpine:3.25.0` both work; `latest` is mapped to the pinned
+version so the checksum remains meaningful.
+
+```c
+static void cache_root(char *out, size_t outlen)
+{
+	const char *env = getenv("MINICTR_IMAGE_DIR");
+	const char *xdg = getenv("XDG_CACHE_HOME");
+	const char *home = getenv("HOME");
+	...
+}
+```
+
+Cache precedence: explicit override, then the XDG cache, then `~/.cache`, then
+`/tmp`. The explicit variable matters when the same cache must be shared between
+an unprivileged pull and a privileged run.
+
+```c
+static void branch_of(const char *version, char *out, size_t outlen)
+```
+
+Alpine publishes under `v3.25`, not `v3.25.0`. Trimming the patch component is
+one line of string surgery and the difference between a working URL and a 404.
+
+```c
+static void download(const char *url, const char *dest)
+{
+	rc = run_program(curl);
+	if (rc == 0) return;
+	if (rc != 127) die("download failed (curl)");
+	rc = run_program(wget);
+	if (rc == 127) die("neither curl nor wget is installed ...");
+	...
+}
+```
+
+Try `curl`, fall back to `wget`, and say clearly what is missing when neither
+exists — that is the only external dependency of the whole program.
+
+```c
+	if (strcmp(digest, expected) != 0) {
+		unlink(file);
+		die("refusing to use a corrupted image");
+	}
+```
+
+A mismatched archive is deleted immediately, so a retry redownloads instead of
+failing forever on a poisoned cache entry.
+
+```c
+	run_program(geteuid() == 0 ? root_tar : user_tar);
+```
+
+The tarball contains device nodes and setuid binaries. Only root can recreate
+them; as a normal user `tar` reports errors for those entries and continues,
+which is fine for the demo.
+
+```c
+	path_printf(staging, sizeof(staging), "%s.tmp.%d", dir, (int)getpid());
+	if (unpack(archive, staging) < 0) die("image extraction failed");
+	if (rename(staging, dir) < 0) die_errno("rename image into place");
+```
+
+Extraction happens in a staging directory that is renamed into place. An
+interrupted unpack therefore never leaves behind a directory that later looks
+like a valid cached image.
+
+The executable is judged by `stat(dir/bin/busybox)`: the presence of a working
+userland, not the exit code of `tar`, decides whether an image is usable.
+
+---
+
+## 7. `src/init.c`
 
 PID 1 inside the container — part of the image, not of the runtime.
 
@@ -758,7 +910,7 @@ init.c return → PID 1 exits → parent waitpid → WEXITSTATUS → minictr ret
 
 ---
 
-## 7. Timeline of one run
+## 8. Timeline of one run
 
 ```
 host shell          minictr (parent)           cloned child (container PID 1)
@@ -786,7 +938,7 @@ host shell          minictr (parent)           cloned child (container PID 1)
 
 ---
 
-## 8. How far this is from a real runtime
+## 9. How far this is from a real runtime
 
 | Capability | minictr | Docker / runc |
 | --- | --- | --- |
@@ -803,7 +955,7 @@ has to add.
 
 ---
 
-## 9. The helper scripts
+## 10. The helper scripts
 
 Four shell scripts sit around the C code.
 
@@ -817,36 +969,6 @@ Four shell scripts sit around the C code.
 `|| code=$?` captures a non-zero status; with `set -e` a bare comparison would
 abort the script instead. The other cases assert PID 1, hostname isolation, an
 invisible host `/home`, and an UP loopback.
-
-### `scripts/fetch-alpine.sh` — fetch a real distribution
-
-```sh
-BRANCH="v$(echo "$VERSION" | cut -d. -f1-2)"
-URL="${BASE}/${BRANCH}/releases/${ARCH}/${TARBALL}"
-```
-
-Alpine publishes releases under the **major.minor** branch (`v3.25`), not the
-full version (`v3.25.0`). Getting this wrong yields a 404.
-
-```sh
-if [ "$VERSION" = "$PINNED_VERSION" ]; then
-	actual="$(sha256sum "$tmp/rootfs.tgz" | cut -d' ' -f1)"
-	if [ "$actual" != "$PINNED_SHA256" ]; then ...
-```
-
-The default version has a pinned checksum so a corrupted or substituted
-download fails loudly.
-
-```sh
-if [ "$(id -u)" = 0 ]; then
-	tar -xzf "$tmp/rootfs.tgz" -C "$DEST"
-else
-	tar -xzf "$tmp/rootfs.tgz" -C "$DEST" --no-same-owner --no-same-permissions
-```
-
-The Alpine tarball contains device nodes and setuid binaries. An unprivileged
-unpack cannot create those, so ownership and mode restoration is skipped and
-the rest of the tree still works for the demo.
 
 ### `scripts/check-alpine.sh` — self-test against the real image
 
@@ -884,13 +1006,13 @@ archive holds the runtime, the tiny image, the docs and a generated
 | `make` | build the runtime and the static init |
 | `make rootfs` | install the init into `rootfs/` |
 | `make demo` / `make check` | run and test the tiny image |
-| `make alpine` | download the real Alpine rootfs |
+| `make alpine` | `minictr pull alpine:<version>` into the cache |
 | `make alpine-demo` / `make alpine-check` | run and test the real image |
 | `make release` | build the archives under `dist/` |
 
 ---
 
-## 10. Why CI was red, and how it was fixed
+## 11. Why CI was red, and how it was fixed
 
 The first push failed in GitHub Actions with:
 

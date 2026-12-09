@@ -35,6 +35,56 @@ host                            minictr                    container
 * Linux 5.11+ with the cgroup v2 unified hierarchy (tested on WSL2, kernel 6.18).
 * `gcc` and `make`. No other packages are needed.
 
+Building from source needs a compiler; **the released binary does not**. For
+`--image` mode the runtime shells out to `curl` (or `wget`) and `tar`, which
+every mainstream distribution already ships.
+
+## Using a released binary
+
+Every tagged version publishes a static-ish x86_64 tarball. Nothing needs to be
+compiled:
+
+```console
+# 1. download both assets from the release page
+$ curl -fLO https://github.com/illagerCPR/container-demo/releases/latest/download/minictr-0.1.1-x86_64.tar.gz
+$ curl -fLO https://github.com/illagerCPR/container-demo/releases/latest/download/minictr-0.1.1-x86_64.tar.gz.sha256
+
+# 2. verify and unpack
+$ sha256sum -c minictr-0.1.1-x86_64.tar.gz.sha256
+minictr-0.1.1-x86_64.tar.gz: OK
+$ tar -xzf minictr-0.1.1-x86_64.tar.gz
+$ cd minictr-0.1.1-x86_64
+
+# 3. what you got
+$ ls
+LICENSE  QUICKSTART.md  README.md  docs/  init  minictr  rootfs/
+```
+
+The archive contains:
+
+| Path | What it is |
+| ---- | ---------- |
+| `minictr` | the runtime |
+| `init` / `rootfs/` | the ~30 line PID 1 and the tiny image that boots it |
+| `docs/` | the manual and the line-by-line walkthrough |
+| `QUICKSTART.md` | the three commands below |
+
+```console
+# run the bundled tiny image
+$ ./minictr run --rootfs ./rootfs --hostname demo -- /init 0
+
+# exit status survives the namespace boundary
+$ ./minictr run --rootfs ./rootfs -- /init 7 ; echo $?
+7
+
+# boot a real Alpine, downloading it on first use
+$ ./minictr run --image alpine -- /bin/sh
+```
+
+No installation step is required; the binary is relocatable. Running it as
+`root` (for example `sudo ./minictr ...`) enables full capabilities inside the
+image, which a real distribution needs.
+
 ## Build and run
 
 ```console
@@ -43,6 +93,7 @@ $ make rootfs        # copies build/init into rootfs/
 $ make demo          # runs the container
 $ make check         # five self-tests on the tiny image
 ```
+
 
 Output of `make demo`:
 
@@ -65,14 +116,20 @@ exiting with   : 0
 ## Usage
 
 ```
-minictr run --rootfs DIR [options] -- CMD [ARG...]
+minictr run (--rootfs DIR | --image REF) [options] -- CMD [ARG...]
+minictr pull REF
 
-  --rootfs DIR      directory used as the container root (required)
+  --rootfs DIR      directory used as the container root
+  --image REF       named image, downloaded on first use (alpine, alpine:3.25.0)
   --hostname NAME   hostname inside the UTS namespace (default: minictr)
   --memory MiB      memory limit via cgroup v2 (default: unlimited)
   --pids N          process limit via cgroup v2 (default: unlimited)
   --cpu PERCENT     CPU quota, percent of one core (default: unlimited)
 ```
+
+Exactly one of `--rootfs` and `--image` must be given. `minictr pull` only
+fills the image cache, which is useful in CI or when you want the download to
+happen before the container starts.
 
 Things to try:
 
@@ -85,23 +142,24 @@ host saw 7
 # the host filesystem is invisible: only /init, /proc and the tmpfs exist
 $ ./build/minictr run --rootfs ./rootfs -- /init
 
-# resource limits (needs sudo to create the cgroup)
+# a named image is fetched once and cached
+$ ./build/minictr pull alpine
+$ ./build/minictr run --image alpine -- /bin/sh
+
+# resource limits (needs root to create the cgroup)
 $ sudo ./build/minictr run --rootfs ./rootfs --memory 32 --pids 16 -- /init
 ```
 
 ## Running a real distribution: Alpine
 
-The tiny `rootfs/` is only a placeholder. To see a genuine Linux userland boot
-inside the container, fetch the official Alpine minirootfs:
+The tiny `rootfs/` is only a placeholder. The runtime can fetch a genuine
+Alpine minirootfs by itself and use it as the container root:
 
 ```console
-$ make alpine          # downloads + unpacks ./alpine (checksum verified)
-$ make alpine-demo     # boots /bin/sh inside Alpine
-$ make alpine-check    # five assertions against the real image
-```
-
-```console
-$ sudo ./build/minictr run --rootfs ./alpine --hostname alpine -- /bin/sh
+$ ./build/minictr run --image alpine -- /bin/sh
+minictr: downloading https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-minirootfs-3.25.0-x86_64.tar.gz
+minictr: checksum ok
+minictr: image alpine:3.25.0 ready at ~/.cache/minictr/images/alpine-3.25.0-x86_64
 / # cat /etc/alpine-release
 3.25.0
 / # ps aux
@@ -110,9 +168,41 @@ PID   USER     TIME  COMMAND
 / # ls /home                          <- the host's /home is not here
 ```
 
-Running it as root is worthwhile: the runtime then skips the user namespace,
-so setuid binaries and device nodes behave exactly as on a real system. Without
-root it still works, with the caller's UID mapped to container root.
+The `make` wrappers do the same thing:
+
+```console
+$ make alpine          # minictr pull alpine:3.25.0
+$ make alpine-demo     # minictr run --image alpine:3.25.0 -- /bin/sh
+$ make alpine-check    # six assertions against the real image
+```
+
+### How the image cache works
+
+| Thing | Value |
+| ----- | ----- |
+| Reference syntax | `alpine`, `alpine:3.25.0` (`latest` maps to the pinned version) |
+| Cache location | `$MINICTR_IMAGE_DIR`, else `$XDG_CACHE_HOME/minictr/images`, else `~/.cache/minictr/images` |
+| Contents | `alpine-<version>-<arch>/` (root filesystem) and `alpine-<version>-<arch>.tgz` |
+| Integrity | SHA-256 pinned per version and architecture; a mismatch aborts and deletes the download |
+| Re-download | delete the `.tgz` (or the whole cache directory) and pull again |
+
+Downloads use `curl`, falling back to `wget`; unpacking uses `tar`. The archive
+is written to a temporary name and renamed only once complete, and extraction
+happens in a staging directory that is renamed into place, so an interrupted run
+never leaves a half-populated image that later looks valid.
+
+## Running as root vs. unprivileged
+
+Both work. The difference is what the container can do:
+
+| | unprivileged | as root |
+| --- | --- | --- |
+| user namespace | created, UID 0 mapped to you | skipped |
+| capabilities inside | none | full set |
+| setuid binaries, `mknod` | unavailable | work |
+| Alpine image | usable for shells and tools | fully functional |
+
+The runtime detects `geteuid() == 0` and adapts; there is no flag to remember.
 
 ## How it works, step by step
 
@@ -124,8 +214,9 @@ root it still works, with the caller's UID mapped to container root.
    the caller's own UID, so no real privilege is gained. Started with `sudo`,
    this step is skipped and the child is genuinely privileged inside the image,
    which a full distribution needs.
-3. **Private mounts.** The child makes its mount namespace private, bind-mounts
-   `--rootfs` onto a temporary directory, and reaches the point where the image
+3. **Private mounts.** The child makes its mount namespace private and
+   bind-mounts the root filesystem (`--rootfs`, or the directory `--image`
+   resolved to) onto a temporary directory, reaching the point where the image
    is the only filesystem left.
 4. **Pivot.** `pivot_root(2)` makes the image the new `/` and parks the host
    root below it; a lazy unmount then throws the host away completely.

@@ -33,11 +33,15 @@ jobs:
       - name: Self-test (tiny image)
         run: sudo --preserve-env=PATH make check
 
-      - name: Fetch Alpine root filesystem
-        run: ./scripts/fetch-alpine.sh
+      - name: Pull the Alpine image
+        run: |
+          export MINICTR_IMAGE_DIR="${GITHUB_WORKSPACE}/.images"
+          ./build/minictr pull alpine:3.25.0
 
-      - name: Self-test (real Alpine)
-        run: sudo --preserve-env=PATH make alpine-check
+      - name: Self-test (real Alpine, image mode)
+        run: |
+          export MINICTR_IMAGE_DIR="${GITHUB_WORKSPACE}/.images"
+          sudo --preserve-env=PATH,MINICTR_IMAGE_DIR make alpine-check
 
       - name: Build release archive
         run: VERSION="0.0.0-ci" ./scripts/make-release.sh

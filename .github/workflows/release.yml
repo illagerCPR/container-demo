@@ -31,10 +31,11 @@ jobs:
       - name: Test (tiny image)
         run: sudo --preserve-env=PATH make check
 
-      - name: Fetch and test Alpine
+      - name: Pull and test the Alpine image
         run: |
-          ./scripts/fetch-alpine.sh
-          sudo --preserve-env=PATH make alpine-check
+          export MINICTR_IMAGE_DIR="${GITHUB_WORKSPACE}/.images"
+          ./build/minictr pull alpine:3.25.0
+          sudo --preserve-env=PATH,MINICTR_IMAGE_DIR make alpine-check
 
       - name: Build archives
         run: VERSION="${GITHUB_REF_NAME}" ./scripts/make-release.sh
