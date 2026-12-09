@@ -47,8 +47,11 @@ cat > "$STAGE/QUICKSTART.md" <<EOF
 # Exit status crosses the namespace boundary
 ./minictr run --rootfs ./rootfs -- /init 7 ; echo \$?
 
-# A real Alpine filesystem (see docs/README.zh-CN.md)
-./minictr run --rootfs /path/to/alpine -- /bin/sh -c 'cat /etc/alpine-release'
+# A real Alpine: downloaded, verified and cached on first use
+./minictr run --image alpine -- /bin/sh
+
+# Pre-fetch only (useful in CI)
+./minictr pull alpine:3.25.0
 \`\`\`
 
 Built from commit $(git rev-parse --short HEAD 2>/dev/null || echo unknown) on $(date -u '+%Y-%m-%dT%H:%M:%SZ').
