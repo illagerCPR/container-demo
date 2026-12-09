@@ -42,14 +42,14 @@ runc——整个运行时直接建立在 `clone(2)`、`mount(2)`、`pivot_root(2
 
 ```console
 # 1. 从 Release 页面下载两个文件
-$ curl -fLO https://github.com/illagerCPR/container-demo/releases/latest/download/minictr-0.1.1-x86_64.tar.gz
-$ curl -fLO https://github.com/illagerCPR/container-demo/releases/latest/download/minictr-0.1.1-x86_64.tar.gz.sha256
+$ curl -fLO https://github.com/illagerCPR/container-demo/releases/latest/download/minictr-0.1.2-x86_64.tar.gz
+$ curl -fLO https://github.com/illagerCPR/container-demo/releases/latest/download/minictr-0.1.2-x86_64.tar.gz.sha256
 
 # 2. 校验并解压
-$ sha256sum -c minictr-0.1.1-x86_64.tar.gz.sha256
-minictr-0.1.1-x86_64.tar.gz: OK
-$ tar -xzf minictr-0.1.1-x86_64.tar.gz
-$ cd minictr-0.1.1-x86_64
+$ sha256sum -c minictr-0.1.2-x86_64.tar.gz.sha256
+minictr-0.1.2-x86_64.tar.gz: OK
+$ tar -xzf minictr-0.1.2-x86_64.tar.gz
+$ cd minictr-0.1.2-x86_64
 ```
 
 压缩包内容：
@@ -103,49 +103,139 @@ loopback       : UP
 exiting with   : 0
 ```
 
-## 用法
+## 命令参考
+
+这是发布版二进制的完整接口。
 
 ```
 minictr run (--rootfs DIR | --image REF) [选项] -- 命令 [参数...]
 minictr pull REF
-
-  --rootfs DIR      作为容器根目录的路径
-  --image REF       命名镜像，首次使用自动下载（alpine、alpine:3.25.0）
-  --hostname NAME   UTS 命名空间内的主机名（默认 minictr）
-  --memory MiB      通过 cgroup v2 限制内存（默认不限）
-  --pids N          通过 cgroup v2 限制进程数（默认不限）
-  --cpu PERCENT     CPU 配额，单核百分比（默认不限）
+minictr images
 ```
 
-`--rootfs` 与 `--image` 必须二选一。`minictr pull` 只填充镜像缓存，适合 CI
-或希望把下载与启动分开的场合。
+### `minictr run` —— 启动容器
 
-可以试试：
+创建命名空间、构建根文件系统，然后用目标命令替换 PID 1。容器的退出码就是
+`minictr` 的退出码。
+
+| 选项 | 参数 | 默认值 | 作用 |
+| ---- | ---- | ------ | ---- |
+| `--rootfs` | 目录 | — | 用该目录作为容器的 `/`，与 `--image` 互斥 |
+| `--image` | 引用 | — | 解析镜像（内置名、归档、目录），首次使用自动下载，与 `--rootfs` 互斥 |
+| `--hostname` | 名称 | `minictr` | 新 UTS 命名空间内的主机名，宿主机不受影响 |
+| `--memory` | MiB | 不限 | cgroup v2 `memory.max`，超限会被 OOM 杀死 |
+| `--pids` | 数量 | 不限 | cgroup v2 `pids.max`，限制容器内进程/线程数 |
+| `--cpu` | 百分比 | 不限 | cgroup v2 `cpu.max` 配额，相对单核（`50` = 半核） |
+| `--` | — | — | 其后的内容原样作为要执行的命令与参数 |
+
+说明：
+
+* `--rootfs` 与 `--image` 只能二选一，两个都给会报错；
+* 命令必须放在 `--` 之后，且路径在**容器内**解析（写 `/bin/sh`，不是 `./sh`）；
+* 资源限制需要在 `/sys/fs/cgroup` 下创建 cgroup 的权限；没有权限时容器照常
+  运行，只打印一行说明表示限额被跳过；
+* 发给 `minictr` 的信号不会转发给容器内进程，运行时只是等待 PID 1 退出。
+
+### `minictr pull` —— 只下载不运行
+
+解析方式与 `--image` 完全一致，并打印最终目录。适合 CI，或把大文件下载与
+真正启动分开：
 
 ```console
-# 退出码能穿过 PID 命名空间回到宿主机
-$ ./build/minictr run --rootfs ./rootfs -- /init 7 ; echo "宿主机看到 $?"
-...
+$ ./minictr pull ubuntu:24.04.5
+minictr: downloading https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-amd64.tar.gz
+minictr: checksum ok
+minictr: image ubuntu:24.04.5 ready at ~/.cache/minictr/images/ubuntu-24.04.5-amd64
+/home/you/.cache/minictr/images/ubuntu-24.04.5-amd64
+```
+
+### `minictr images` —— 列出缓存
+
+每个缓存镜像打印一个目录名，不访问网络；缓存为空时也返回 0。
+
+```console
+$ ./minictr images
+alpine-3.25.0-x86_64
+ubuntu-24.04.5-amd64
+custom-9f2c1d4be7a05e63
+```
+
+### 镜像引用形式
+
+| 引用 | 含义 |
+| ---- | ---- |
+| `alpine` | 内置 Alpine minirootfs，固定版本 |
+| `alpine:3.25.0` | 同上，写出版本号 |
+| `ubuntu` / `ubuntu:24.04.5` | 内置 Ubuntu base 镜像 |
+| `./rootfs.tar.gz` | 自定义归档，只解包一次并按内容摘要缓存 |
+| `./some-dir/` | 已存在的目录，直接作为 `/` |
+
+内置名只接受下表中列出的版本；写错名字时会打印支持列表，而不是去下载一个
+未经校验的东西。
+
+| 镜像 | 版本 | 归档 | 校验 |
+| ---- | ---- | ---- | ---- |
+| `alpine` | 3.25.0 | Alpine minirootfs | SHA-256 固定 |
+| `ubuntu` | 24.04.5 | Ubuntu base | SHA-256 固定 |
+
+### 环境变量
+
+| 变量 | 默认 | 含义 |
+| ---- | ---- | ---- |
+| `MINICTR_IMAGE_DIR` | 未设置 | 镜像缓存目录，优先于下面两项 |
+| `XDG_CACHE_HOME` | 未设置 | 次选：`$XDG_CACHE_HOME/minictr/images` |
+| `HOME` | 未设置 | 再次：`$HOME/.cache/minictr/images`；都未设置则用 `/tmp/minictr/images` |
+
+### 退出码
+
+| 码 | 含义 |
+| -- | ---- |
+| 0–255 | 容器自身的退出码 |
+| 128 + N | 容器内 PID 1 被信号 N 杀死（如 137 = `SIGKILL`） |
+| 1 | 运行时失败（镜像损坏、挂载失败等） |
+| 2 | 用法错误（参数不对、镜像名未知） |
+
+### 外部依赖
+
+`minictr` 本身是单个二进制。只有镜像模式会调用外部程序：
+
+| 工具 | 用途 | 缺失时 |
+| ---- | ---- | ------ |
+| `curl`，否则 `wget` | 下载镜像 | 明确报错；`--rootfs` 仍可正常使用 |
+| `tar` | 解包归档 | 下载校验后会明确报错 |
+| `sha256sum`，否则 `shasum` | 校验下载 | 打印“已跳过校验”的警告 |
+
+### 常用示例
+
+```console
+# 自带的迷你镜像，指定主机名
+$ ./minictr run --rootfs ./rootfs --hostname demo -- /init 0
+
+# 退出码穿过命名空间边界
+$ ./minictr run --rootfs ./rootfs -- /init 7 ; echo "宿主机看到 $?"
 宿主机看到 7
 
-# 宿主机文件系统不可见：容器里只有 /init、/proc 和根目录
-$ ./build/minictr run --rootfs ./rootfs -- /init
+# 真实发行版，首次下载后走缓存
+$ ./minictr run --image alpine -- /bin/sh
+$ ./minictr run --image ubuntu:24.04.5 -- /bin/bash
 
-# 命名镜像只下载一次，之后走缓存
-$ ./build/minictr pull alpine
-$ ./build/minictr run --image alpine -- /bin/sh
+# 自己打包的自定义根文件系统
+$ tar -czf my-rootfs.tar.gz -C ./my-rootfs .
+$ ./minictr run --image ./my-rootfs.tar.gz -- /bin/sh
 
-# 资源限制（创建 cgroup 需要 root）
-$ sudo ./build/minictr run --rootfs ./rootfs --memory 32 --pids 16 -- /init
+# 先预取，再带限额复用
+$ ./minictr pull ./my-rootfs.tar.gz
+$ ./minictr run --image ./my-rootfs.tar.gz --memory 128 --pids 32 -- /bin/sh
 ```
 
-## 跑一个真实发行版：Alpine
+## 内置镜像与自定义 rootfs
 
-`rootfs/` 里的迷你镜像只是占位符。运行时可以自己下载 Alpine 官方 minirootfs
-并把它当作容器根目录：
+压缩包里的 `rootfs/` 只是占位符，要跑真实用户态有三条路。
+
+### Alpine（小、快）
 
 ```console
-$ ./build/minictr run --image alpine -- /bin/sh
+$ ./minictr run --image alpine -- /bin/sh
 minictr: downloading https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-minirootfs-3.25.0-x86_64.tar.gz
 minictr: checksum ok
 minictr: image alpine:3.25.0 ready at ~/.cache/minictr/images/alpine-3.25.0-x86_64
@@ -157,27 +247,61 @@ PID   USER     TIME  COMMAND
 / # ls /home                          <- 宿主机的 /home 不在这里
 ```
 
-Makefile 里是同一件事的封装：
+### Ubuntu base
 
 ```console
-$ make alpine          # minictr pull alpine:3.25.0
-$ make alpine-demo     # minictr run --image alpine:3.25.0 -- /bin/sh
-$ make alpine-check    # 针对真实镜像跑六项断言
+$ ./minictr run --image ubuntu:24.04.5 --hostname ubuntu -- /bin/bash
+minictr: downloading https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-amd64.tar.gz
+minictr: checksum ok
+minictr: image ubuntu:24.04.5 ready at ~/.cache/minictr/images/ubuntu-24.04.5-amd64
+root@ubuntu:/# . /etc/os-release; echo "$PRETTY_NAME"
+Ubuntu 24.04.5 LTS
+root@ubuntu:/# ps -eo pid,comm
+    PID COMMAND
+      1 bash
 ```
+
+### 自定义 rootfs
+
+任何目录都能当根文件系统；任何归档都会被解包进缓存，并以它的 SHA-256 作为
+键——同一个归档永远对应同一个缓存项，不同的归档不会互相覆盖：
+
+```console
+$ ./minictr run --image ./my-rootfs/ -- /bin/sh          # 目录，原地使用
+$ ./minictr run --image ./my-rootfs.tar.gz -- /bin/sh    # 归档，只解包一次
+minictr: unpacking custom rootfs ./my-rootfs.tar.gz
+minictr: custom image ready at ~/.cache/minictr/images/custom-9f2c1d4be7a05e63
+```
+
+自定义镜像不做固定摘要校验——那是你自己的归档，信任判断由你负责。其余行为
+（暂存解包、原子改名、缓存复用）与内置镜像完全一致。
 
 ### 镜像缓存规则
 
 | 项目 | 取值 |
 | ---- | ---- |
-| 引用写法 | `alpine`、`alpine:3.25.0`（`latest` 指向固定版本） |
 | 缓存位置 | `$MINICTR_IMAGE_DIR`，否则 `$XDG_CACHE_HOME/minictr/images`，再否则 `~/.cache/minictr/images` |
-| 缓存内容 | `alpine-<版本>-<架构>/`（根文件系统）与 `alpine-<版本>-<架构>.tgz` |
+| 目录命名 | 内置镜像 `<名>-<版本>-<架构>/`；归档 `custom-<摘要>/` |
+| 同时保留 | 源归档 `<名>-<版本>-<架构>.tgz` |
 | 完整性 | 按版本与架构固定 SHA-256；不匹配则中止并删除下载文件 |
 | 重新下载 | 删掉 `.tgz`（或整个缓存目录）后重新 pull |
+| 离线使用 | 一旦缓存，运行无需联网 |
 
-下载使用 `curl`，没有则回退 `wget`；解包使用 `tar`。下载先写临时文件名、完成
-后才改名，解包也在临时目录中进行再整体改名，因此中途失败不会留下“看起来
+下载使用 `curl`，没有则回退 `wget`；解包使用 `tar`。下载先写临时文件名，完成
+后才改名；解包在暂存目录中进行、成功后整体改名，因此中途失败不会留下“看起来
 完整”的半截镜像。
+
+### 对应的 make 目标
+
+| 目标 | 等价于 |
+| ---- | ------ |
+| `make alpine` | `minictr pull alpine:3.25.0` |
+| `make alpine-demo` | 用 `/bin/sh` 跑 Alpine |
+| `make alpine-check` | 对 Alpine 跑七项断言 |
+| `make ubuntu` | `minictr pull ubuntu:24.04.5` |
+| `make ubuntu-demo` | 用 `/bin/bash` 跑 Ubuntu |
+| `make ubuntu-check` | 对 Ubuntu 跑七项断言 |
+| `make image-check` | 上面两者都跑 |
 
 ## root 与普通用户模式
 

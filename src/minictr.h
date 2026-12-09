@@ -59,4 +59,7 @@ int container_child(void *arg);
  */
 char *image_resolve(const char *ref);
 
+/* image.c: print the cached images, one per line. */
+void image_list(void);
+
 #endif /* MINICTR_H */

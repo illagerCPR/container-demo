@@ -821,24 +821,26 @@ for (int i = 0; i < 50; i++) {
 
 ---
 
-## 6. `src/image.c`（约 400 行）
+## 6. `src/image.c`
 
-命名镜像。这个文件完全不碰命名空间——轮到它时，问题只是“把
-`alpine:3.25.0` 变成磁盘上的一个目录”。
+镜像。这个文件完全不碰命名空间——轮到它时，问题只是“把这个引用变成一个目录”。
 
 ```c
-static const struct pinned_image {
+static const struct image_def {
 	const char *name;
 	const char *version;
-	const char *arch;
+	enum image_kind kind;
 	const char *sha256;
-} pinned[] = {
-	{"alpine", "3.25.0", "x86_64",
-	 "2ca566adec81d9e0002c2a50366c3a139236bfc9b5763165fd02809613bab568"},
+	const char *probe;
+} images[] = {
+	{"alpine", "3.25.0", KIND_ALPINE, "<摘要>", "/bin/busybox"},
+	{"ubuntu", "24.04.5", KIND_UBUNTU, "<摘要>", "/bin/bash"},
 };
 ```
 
-一张可信归档表。不在表里的组合也能下载，只是会提醒用户无法校验。
+每个受支持的版本一行，并带上钉死的摘要。不在表里的引用会被**拒绝**，而不是
+未经校验地下载：根文件系统是整个程序里最敏感的东西。`probe` 是那个“文件存在
+就说明这棵树可用”的标记。
 
 ```c
 static void path_printf(char *out, size_t outlen, const char *fmt, ...)
@@ -854,7 +856,7 @@ static void path_printf(char *out, size_t outlen, const char *fmt, ...)
 }
 ```
 
-`snprintf` 的薄封装，把截断当成致命错误。用 `PATH_MAX` 做基底再拼后缀，正是
+`snprintf` 的薄封装，把截断视为致命错误。用 `PATH_MAX` 做基底再拼后缀，正是
 最容易发生静默截断的地方，而截断后的路径会指向错误的目录。
 
 ```c
@@ -869,41 +871,48 @@ static int run_program(char *const argv[])
 }
 ```
 
-`curl`/`wget`/`tar` 都只是普通进程，`execvp` 会搜索 `PATH`，所以用的是用户
-自己装的那份工具。退出码 127 是子进程表达“这个程序不存在”的方式，调用方
-据此区分“工具缺失”和“工具执行失败”。
+`curl`/`wget`/`tar` 都只是普通进程，`execvp` 会搜索 `PATH`，因此用的是用户
+自己装的那份工具。退出码 127 是子进程表达“这个程序不存在”的方式，调用方据此
+区分“工具缺失”和“工具执行失败”。
 
 ```c
-static void parse_ref(const char *ref, ...)
+static int arch_for(enum image_kind kind, const char *uname_arch, ...)
 {
-	const char *colon = strchr(ref, ':');
-	if (colon == NULL) { name = ref; version = 默认版本; }
-	else { name = 冒号前; version = 冒号后; }
-}
-```
-
-`alpine` 与 `alpine:3.25.0` 都可用；`latest` 被映射到固定版本，这样校验和才
-有意义。
-
-```c
-static void cache_root(char *out, size_t outlen)
-{
-	const char *env = getenv("MINICTR_IMAGE_DIR");
-	const char *xdg = getenv("XDG_CACHE_HOME");
-	const char *home = getenv("HOME");
+	if (strcmp(uname_arch, "x86_64") == 0) {
+		snprintf(out, outlen, "%s",
+			 kind == KIND_ALPINE ? "x86_64" : "amd64");
+		return 0;
+	}
 	...
 }
 ```
 
-缓存优先级：显式变量 → XDG 缓存 → `~/.cache` → `/tmp`。显式变量的意义在于
-让“普通用户 pull、root 运行”共享同一份缓存。
+`uname -m` 说的是 `x86_64`，但 Ubuntu 管它叫 `amd64`，Alpine 沿用 `x86_64`；
+arm 则是 `aarch64` 与 `arm64`。在这里翻译一次，其它函数就不必关心这种琐碎
+差异。同一个函数也顺便判断宿主机架构是否受支持。
 
 ```c
-static void branch_of(const char *version, char *out, size_t outlen)
+static const struct image_def *find_def(const char *name, const char *version,
+					const char **supported)
 ```
 
-Alpine 的发布路径是 `v3.25` 而不是 `v3.25.0`。去掉补丁号只是几行字符串操作，
-却决定了 URL 是能下载还是 404。
+查表；查不到时构造 `"alpine:3.25.0, ubuntu:24.04.5"`，让报错直接告诉用户
+**有哪些可用**，而不是让人猜。
+
+```c
+static void build_url(const struct image_def *def, ...)
+{
+	branch_of(version, branch, sizeof(branch));
+	switch (def->kind) {
+	case KIND_ALPINE: snprintf(out, outlen, ALPINE_MIRROR, ...); break;
+	case KIND_UBUNTU: snprintf(out, outlen, UBUNTU_MIRROR, ...); break;
+	}
+}
+```
+
+两个项目的发布目录结构不同——Alpine 按分支嵌套、版本号出现两次，Ubuntu 全都
+放在 `releases/<主次版本>/release/` 下——所以 URL 布局属于“镜像种类”的属性，
+不该硬套成一个通用模板。
 
 ```c
 static void download(const char *url, const char *dest)
@@ -927,8 +936,8 @@ static void download(const char *url, const char *dest)
 	}
 ```
 
-校验和不匹配的归档会立即删除，于是重试会重新下载，而不是永远卡在一条被污染
-的缓存项上。
+校验和不匹配的归档立即删除，于是重试会重新下载，而不是永远卡在被污染的缓存
+项上。摘要来自 `sha256sum`，没有时用 `shasum -a 256`。
 
 ```c
 	run_program(geteuid() == 0 ? root_tar : user_tar);
@@ -938,16 +947,81 @@ static void download(const char *url, const char *dest)
 会对这些条目报错并继续，对演示来说完全够用。
 
 ```c
+static void extract_into(const char *archive, const char *dir)
+{
 	path_printf(staging, sizeof(staging), "%s.tmp.%d", dir, (int)getpid());
 	if (unpack(archive, staging) < 0) die("image extraction failed");
 	if (rename(staging, dir) < 0) die_errno("rename image into place");
+}
 ```
 
-解包先在临时目录进行，完成后整体改名。中途失败因此不会留下一个“看起来像
-有效缓存”的目录。
+解包先在暂存目录进行，成功后整体改名，因此中途失败绝不会留下一个“之后看起来
+像有效缓存”的目录。同一个函数同时服务于下载的镜像和自定义归档。
 
-镜像是否可用，以 `stat(dir/bin/busybox)` 判定：有没有可用的用户态才是标准，
-而不是 `tar` 的退出码。
+```c
+static char *custom_archive(const char *archive)
+{
+	file_digest(archive, digest, sizeof(digest));
+	if (digest[0] != '\0')
+		snprintf(key, sizeof(key), "%.16s", digest);
+	else {
+		stat(archive, &st);
+		snprintf(key, sizeof(key), "m%lx", (unsigned long)st.st_mtime);
+	}
+	path_printf(dir, sizeof(dir), "%s/custom-%s", root, key);
+	if (stat(dir, &st) == 0)
+		return strdup(dir);
+	...
+}
+```
+
+自定义归档以**内容摘要**为键缓存，同一个 tar 包永远对应同一项，不同的包不会
+互相覆盖。没有 sha256 工具时退化为修改时间——弱一些，但对缓存足够稳定，也
+绝不会被误认为“已校验的镜像”。
+
+```c
+	if (stat(ref, &st) == 0) {
+		if (S_ISDIR(st.st_mode))
+			return strdup(ref);
+		if (S_ISREG(st.st_mode))
+			return custom_archive(ref);
+	}
+```
+
+分派依据是引用**实际上是什么**，而不是它长什么样：已存在的目录原地使用，
+已存在的文件当作归档，其余才按内置镜像解析。`--image ./my-rootfs/` 与
+`--image ./my-rootfs.tar.gz` 因此都不需要额外开关。
+
+```c
+	if (stat(dir, &st) == 0)
+		return strdup(dir);      /* 命中缓存，不联网 */
+
+	if (stat(archive, &st) != 0) {
+		path_printf(part, sizeof(part), "%s.part", archive);
+		download(url, part);
+		rename(part, archive);
+	}
+	verify(archive, def->sha256);
+	extract_into(archive, dir);
+```
+
+首次使用的完整路径：命中缓存 → 下载到 `.part` 再改名（半截文件绝不能看起来
+完整）→ 校验 → 解包。之后还要检查 probe 文件，因为 `tar` 成功退出并不等于
+得到可用的用户态。
+
+```c
+void image_list(void)
+{
+	...
+	if (ent->d_name[0] == '.' ||
+	    strstr(ent->d_name, ".tgz") || strstr(ent->d_name, ".part") ||
+	    strstr(ent->d_name, ".tmp."))
+		continue;
+	printf("%s\n", ent->d_name);
+}
+```
+
+`minictr images` 就是一次目录列举，把内部中间文件过滤掉，从不联网。
 
 ---
 
@@ -1110,19 +1184,35 @@ C 代码之外，仓库里还有三个 shell 脚本，各司其职。
 用 `|| code=$?` 捕获非零退出码（`set -e` 下直接比较会中止脚本）。其余四项
 分别断言 PID 1、主机名隔离、宿主 `/home` 不可见、loopback 为 UP。
 
-### `scripts/check-alpine.sh`：真实镜像自检
+### `scripts/check-image.sh`：真实镜像自检
 
 ```sh
-run() {
-	if [ "$(id -u)" = 0 ]; then
-		"$RUNTIME" "$@"
-	elif ... 能用免密提升权限; then
-		<提升权限命令> "$RUNTIME" "$@"
-	else
-		"$RUNTIME" "$@"
-	fi
-}
+RUNTIME="$1"
+REF="${2:-alpine:3.25.0}"
+RELEASE_FILE="${3:-}"
+"$RUNTIME" pull "$REF" >/dev/null
 ```
+
+同一个脚本驱动所有发行版，第三个参数指定要读的 release 文件。
+`make alpine-check` 与 `make ubuntu-check` 的差别只在这里。
+
+```sh
+out=$(run run --image "$REF" --hostname minictr -- /bin/sh -c 'echo $$')
+[ "$out" = 1 ] || { echo "FAIL: expected PID 1, got '$out'"; exit 1; }
+```
+
+`$$` 是 shell 自己的 PID。内建命令不会 exec，所以打印出来就是容器的 PID 1；
+而读**子进程**的 `/proc/self/status` 得到的是下一个 PID，早先版本的检查因此
+在 Ubuntu 上误报失败。
+
+```sh
+marker="/tmp/minictr-host-marker.$$"
+: > "$marker"
+out=$(run run --image "$REF" -- /bin/sh -c "[ -e $marker ] && echo visible || echo hidden")
+```
+
+在宿主机上创建一个必须“从容器内看不见”的文件，以此证明宿主根目录真的消失了，
+又不依赖任何发行版特有的路径。
 
 优先以管理员身份运行，因为只有 root 模式下容器内的 `mknod`、setuid 才真正
 可用；拿不到则回退到非特权模式，测试依然成立。
@@ -1144,8 +1234,10 @@ NAME="minictr-${VERSION}-x86_64"
 | `make` | 编译运行时与静态 init |
 | `make rootfs` | 把 init 装进 `rootfs/` |
 | `make demo` / `make check` | 迷你镜像运行与自检 |
-| `make alpine` | `minictr pull alpine:<版本>` 到缓存 |
-| `make alpine-demo` / `make alpine-check` | 真实镜像运行与自检 |
+| `make alpine` / `make ubuntu` | `minictr pull <引用>` 到缓存 |
+| `make alpine-demo` / `make alpine-check` | Alpine 运行与自检 |
+| `make ubuntu-demo` / `make ubuntu-check` | Ubuntu 运行与自检 |
+| `make image-check` | 两个发行版都跑 |
 | `make release` | 生成 `dist/` 下的发布包 |
 
 ---

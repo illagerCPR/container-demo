@@ -33,15 +33,22 @@ jobs:
       - name: Self-test (tiny image)
         run: sudo --preserve-env=PATH make check
 
-      - name: Pull the Alpine image
+      - name: Pull the distribution images
         run: |
           export MINICTR_IMAGE_DIR="${GITHUB_WORKSPACE}/.images"
           ./build/minictr pull alpine:3.25.0
+          ./build/minictr pull ubuntu:24.04.5
+          ./build/minictr images
 
-      - name: Self-test (real Alpine, image mode)
+      - name: Self-test (real images: Alpine + Ubuntu)
         run: |
           export MINICTR_IMAGE_DIR="${GITHUB_WORKSPACE}/.images"
-          sudo --preserve-env=PATH,MINICTR_IMAGE_DIR make alpine-check
+          sudo --preserve-env=PATH,MINICTR_IMAGE_DIR make image-check
+
+      - name: Self-test (custom rootfs archive)
+        run: |
+          tar -czf "${RUNNER_TEMP}/custom.tar.gz" -C ./rootfs init
+          ./build/minictr run --image "${RUNNER_TEMP}/custom.tar.gz" -- /init 0
 
       - name: Build release archive
         run: VERSION="0.0.0-ci" ./scripts/make-release.sh

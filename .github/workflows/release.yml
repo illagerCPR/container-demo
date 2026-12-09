@@ -31,11 +31,12 @@ jobs:
       - name: Test (tiny image)
         run: sudo --preserve-env=PATH make check
 
-      - name: Pull and test the Alpine image
+      - name: Pull and test the distribution images
         run: |
           export MINICTR_IMAGE_DIR="${GITHUB_WORKSPACE}/.images"
           ./build/minictr pull alpine:3.25.0
-          sudo --preserve-env=PATH,MINICTR_IMAGE_DIR make alpine-check
+          ./build/minictr pull ubuntu:24.04.5
+          sudo --preserve-env=PATH,MINICTR_IMAGE_DIR make image-check
 
       - name: Build archives
         run: VERSION="${GITHUB_REF_NAME}" ./scripts/make-release.sh

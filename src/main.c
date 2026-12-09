@@ -120,11 +120,13 @@ static void usage(void)
 	fprintf(stderr,
 		"usage: minictr run (--rootfs DIR | --image REF) [options] -- CMD [ARG...]\n"
 		"       minictr pull REF\n"
+		"       minictr images\n"
 		"\n"
 		"options:\n"
 		"  --rootfs DIR      directory used as the container root\n"
-		"  --image REF       named image, downloaded on first use (e.g. alpine,\n"
-		"                    alpine:3.25.0). One of --rootfs/--image is required\n"
+		"  --image REF       image reference: a built-in name (alpine, ubuntu),\n"
+		"                    an archive to unpack, or an existing directory.\n"
+		"                    Exactly one of --rootfs/--image is required\n"
 		"  --hostname NAME   hostname inside the UTS namespace (default: minictr)\n"
 		"  --memory MiB      memory limit via cgroup v2 (default: unlimited)\n"
 		"  --pids N          process limit via cgroup v2 (default: unlimited)\n"
@@ -136,7 +138,10 @@ static void usage(void)
 		"examples:\n"
 		"  minictr run --rootfs ./rootfs --hostname demo -- /init\n"
 		"  minictr run --image alpine -- /bin/sh\n"
-		"  minictr pull alpine:3.25.0\n");
+		"  minictr run --image ubuntu:24.04.5 -- /bin/bash\n"
+		"  minictr run --image ./my-rootfs.tar.gz -- /bin/sh\n"
+		"  minictr pull ubuntu\n"
+		"  minictr images\n");
 	exit(2);
 }
 
@@ -199,6 +204,12 @@ int main(int argc, char **argv)
 
 	if (argc < 2)
 		usage();
+
+	/* "images" lists the cache without touching the network. */
+	if (strcmp(argv[1], "images") == 0) {
+		image_list();
+		return 0;
+	}
 
 	/* "pull" only populates the image cache; it never starts a container. */
 	if (strcmp(argv[1], "pull") == 0) {

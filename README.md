@@ -46,14 +46,14 @@ compiled:
 
 ```console
 # 1. download both assets from the release page
-$ curl -fLO https://github.com/illagerCPR/container-demo/releases/latest/download/minictr-0.1.1-x86_64.tar.gz
-$ curl -fLO https://github.com/illagerCPR/container-demo/releases/latest/download/minictr-0.1.1-x86_64.tar.gz.sha256
+$ curl -fLO https://github.com/illagerCPR/container-demo/releases/latest/download/minictr-0.1.2-x86_64.tar.gz
+$ curl -fLO https://github.com/illagerCPR/container-demo/releases/latest/download/minictr-0.1.2-x86_64.tar.gz.sha256
 
 # 2. verify and unpack
-$ sha256sum -c minictr-0.1.1-x86_64.tar.gz.sha256
-minictr-0.1.1-x86_64.tar.gz: OK
-$ tar -xzf minictr-0.1.1-x86_64.tar.gz
-$ cd minictr-0.1.1-x86_64
+$ sha256sum -c minictr-0.1.2-x86_64.tar.gz.sha256
+minictr-0.1.2-x86_64.tar.gz: OK
+$ tar -xzf minictr-0.1.2-x86_64.tar.gz
+$ cd minictr-0.1.2-x86_64
 
 # 3. what you got
 $ ls
@@ -113,50 +113,144 @@ loopback       : UP
 exiting with   : 0
 ```
 
-## Usage
+## Command reference
+
+This is the complete interface of the released `minictr` binary.
 
 ```
 minictr run (--rootfs DIR | --image REF) [options] -- CMD [ARG...]
 minictr pull REF
-
-  --rootfs DIR      directory used as the container root
-  --image REF       named image, downloaded on first use (alpine, alpine:3.25.0)
-  --hostname NAME   hostname inside the UTS namespace (default: minictr)
-  --memory MiB      memory limit via cgroup v2 (default: unlimited)
-  --pids N          process limit via cgroup v2 (default: unlimited)
-  --cpu PERCENT     CPU quota, percent of one core (default: unlimited)
+minictr images
 ```
 
-Exactly one of `--rootfs` and `--image` must be given. `minictr pull` only
-fills the image cache, which is useful in CI or when you want the download to
-happen before the container starts.
+### `minictr run` — start a container
 
-Things to try:
+Creates the namespaces, builds the root filesystem, and replaces PID 1 with
+`CMD`. The container's exit status becomes `minictr`'s exit status.
+
+| Option | Argument | Default | Effect |
+| ------ | -------- | ------- | ------ |
+| `--rootfs` | directory | — | Use this directory as the container's `/`. Mutually exclusive with `--image`. |
+| `--image` | reference | — | Resolve an image (built-in name, archive, or directory), fetching it on first use. Mutually exclusive with `--rootfs`. |
+| `--hostname` | name | `minictr` | Hostname inside the new UTS namespace. The host's hostname is unaffected. |
+| `--memory` | MiB | unlimited | cgroup v2 `memory.max`. The container is OOM-killed past this limit. |
+| `--pids` | count | unlimited | cgroup v2 `pids.max`. Caps processes and threads in the container. |
+| `--cpu` | percent | unlimited | cgroup v2 `cpu.max` quota, as a percentage of one core (`50` = half a core). |
+| `--` | — | — | Everything after it is the command and its arguments, verbatim. |
+
+Notes:
+
+* `--rootfs` and `--image` are alternatives; giving both is an error.
+* The command must come after `--`, and its path is resolved **inside** the
+  container (`/bin/sh`, not `./sh`).
+* Resource limits need permission to create a cgroup under `/sys/fs/cgroup`.
+  Without it the container still runs, and a note says the limits were skipped.
+* Signals sent to `minictr` are not forwarded to the container payload; the
+  runtime simply waits for PID 1 to exit.
+
+### `minictr pull` — fetch without running
+
+Resolves the reference exactly like `--image` and prints the resulting
+directory. Useful in CI, or to separate a large download from the run:
 
 ```console
-# the exit status survives the trip through the PID namespace
-$ ./build/minictr run --rootfs ./rootfs -- /init 7 ; echo "host saw $?"
-...
+$ ./minictr pull ubuntu:24.04.5
+minictr: downloading https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-amd64.tar.gz
+minictr: checksum ok
+minictr: image ubuntu:24.04.5 ready at ~/.cache/minictr/images/ubuntu-24.04.5-amd64
+/home/you/.cache/minictr/images/ubuntu-24.04.5-amd64
+```
+
+### `minictr images` — list the cache
+
+Prints one directory name per cached image. It never touches the network and
+exits 0 even when the cache is empty.
+
+```console
+$ ./minictr images
+alpine-3.25.0-x86_64
+ubuntu-24.04.5-amd64
+custom-9f2c1d4be7a05e63
+```
+
+### Image references
+
+| Reference | Meaning |
+| --------- | ------- |
+| `alpine` | built-in Alpine minirootfs, pinned version |
+| `alpine:3.25.0` | the same, with the version spelled out |
+| `ubuntu` / `ubuntu:24.04.5` | built-in Ubuntu base image |
+| `./rootfs.tar.gz` | custom archive, unpacked once and cached by content digest |
+| `./some-dir/` | existing directory used directly as `/` |
+
+Only versions listed in the table below are accepted for built-in names; an
+unknown name prints the supported list instead of downloading something
+unverified.
+
+| Image | Version | Archive | Verified |
+| ----- | ------- | ------- | -------- |
+| `alpine` | 3.25.0 | Alpine minirootfs | SHA-256 pinned |
+| `ubuntu` | 24.04.5 | Ubuntu base | SHA-256 pinned |
+
+### Environment variables
+
+| Variable | Default | Meaning |
+| -------- | ------- | ------- |
+| `MINICTR_IMAGE_DIR` | unset | Cache directory for images. Overrides the two fallbacks below. |
+| `XDG_CACHE_HOME` | unset | Second choice: images go to `$XDG_CACHE_HOME/minictr/images`. |
+| `HOME` | unset | Third choice: `$HOME/.cache/minictr/images`; `/tmp/minictr/images` if unset. |
+
+### Exit status
+
+| Code | Meaning |
+| ---- | ------- |
+| 0–255 | the container's own exit status |
+| 128 + N | the container's PID 1 was killed by signal N (e.g. 137 = `SIGKILL`) |
+| 1 | runtime failure (bad image, mount error, …) |
+| 2 | usage error (bad options, unknown image name) |
+
+### External tools
+
+`minictr` itself is a single binary. Only image mode shells out:
+
+| Tool | Used for | If missing |
+| ---- | -------- | ---------- |
+| `curl`, else `wget` | downloading images | a clear error; `--rootfs` still works |
+| `tar` | unpacking archives | a clear error after the download is verified |
+| `sha256sum`, else `shasum` | verifying downloads | a warning that verification was skipped |
+
+### Common examples
+
+```console
+# tiny bundled image, with a hostname
+$ ./minictr run --rootfs ./rootfs --hostname demo -- /init 0
+
+# exit status crosses the namespace boundary
+$ ./minictr run --rootfs ./rootfs -- /init 7 ; echo "host saw $?"
 host saw 7
 
-# the host filesystem is invisible: only /init, /proc and the tmpfs exist
-$ ./build/minictr run --rootfs ./rootfs -- /init
+# a real distribution, fetched on first use and then cached
+$ ./minictr run --image alpine -- /bin/sh
+$ ./minictr run --image ubuntu:24.04.5 -- /bin/bash
 
-# a named image is fetched once and cached
-$ ./build/minictr pull alpine
-$ ./build/minictr run --image alpine -- /bin/sh
+# a custom root filesystem from a tarball you built yourself
+$ tar -czf my-rootfs.tar.gz -C ./my-rootfs .
+$ ./minictr run --image ./my-rootfs.tar.gz -- /bin/sh
 
-# resource limits (needs root to create the cgroup)
-$ sudo ./build/minictr run --rootfs ./rootfs --memory 32 --pids 16 -- /init
+# the same, pre-fetched, then reused with limits
+$ ./minictr pull ./my-rootfs.tar.gz
+$ ./minictr run --image ./my-rootfs.tar.gz --memory 128 --pids 32 -- /bin/sh
 ```
 
-## Running a real distribution: Alpine
+## Built-in images and custom root filesystems
 
-The tiny `rootfs/` is only a placeholder. The runtime can fetch a genuine
-Alpine minirootfs by itself and use it as the container root:
+The tiny `rootfs/` in the archive is only a placeholder. Three ways to get a
+real userland:
+
+### Alpine (small, fast)
 
 ```console
-$ ./build/minictr run --image alpine -- /bin/sh
+$ ./minictr run --image alpine -- /bin/sh
 minictr: downloading https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-minirootfs-3.25.0-x86_64.tar.gz
 minictr: checksum ok
 minictr: image alpine:3.25.0 ready at ~/.cache/minictr/images/alpine-3.25.0-x86_64
@@ -168,28 +262,64 @@ PID   USER     TIME  COMMAND
 / # ls /home                          <- the host's /home is not here
 ```
 
-The `make` wrappers do the same thing:
+### Ubuntu base
 
 ```console
-$ make alpine          # minictr pull alpine:3.25.0
-$ make alpine-demo     # minictr run --image alpine:3.25.0 -- /bin/sh
-$ make alpine-check    # six assertions against the real image
+$ ./minictr run --image ubuntu:24.04.5 --hostname ubuntu -- /bin/bash
+minictr: downloading https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-amd64.tar.gz
+minictr: checksum ok
+minictr: image ubuntu:24.04.5 ready at ~/.cache/minictr/images/ubuntu-24.04.5-amd64
+root@ubuntu:/# . /etc/os-release; echo "$PRETTY_NAME"
+Ubuntu 24.04.5 LTS
+root@ubuntu:/# ps -eo pid,comm
+    PID COMMAND
+      1 bash
 ```
+
+### Custom root filesystems
+
+Any directory works as a root filesystem, and any tarball is unpacked into the
+cache keyed by its SHA-256 — the same archive always maps to the same cache
+entry, a different one never overwrites it:
+
+```console
+$ ./minictr run --image ./my-rootfs/ -- /bin/sh          # directory, used in place
+$ ./minictr run --image ./my-rootfs.tar.gz -- /bin/sh    # archive, unpacked once
+minictr: unpacking custom rootfs ./my-rootfs.tar.gz
+minictr: custom image ready at ~/.cache/minictr/images/custom-9f2c1d4be7a05e63
+```
+
+A custom image is not verified against a pinned digest — it is your own
+archive, so the trust decision is yours. Everything else (staging extraction,
+atomic rename, cache reuse) behaves exactly like the built-in images.
 
 ### How the image cache works
 
 | Thing | Value |
 | ----- | ----- |
-| Reference syntax | `alpine`, `alpine:3.25.0` (`latest` maps to the pinned version) |
 | Cache location | `$MINICTR_IMAGE_DIR`, else `$XDG_CACHE_HOME/minictr/images`, else `~/.cache/minictr/images` |
-| Contents | `alpine-<version>-<arch>/` (root filesystem) and `alpine-<version>-<arch>.tgz` |
+| Directory names | `<image>-<version>-<arch>/` for built-ins, `custom-<digest>/` for archives |
+| Also kept | the source archive as `<image>-<version>-<arch>.tgz` |
 | Integrity | SHA-256 pinned per version and architecture; a mismatch aborts and deletes the download |
 | Re-download | delete the `.tgz` (or the whole cache directory) and pull again |
+| Offline use | once cached, running needs no network |
 
 Downloads use `curl`, falling back to `wget`; unpacking uses `tar`. The archive
 is written to a temporary name and renamed only once complete, and extraction
 happens in a staging directory that is renamed into place, so an interrupted run
 never leaves a half-populated image that later looks valid.
+
+### make targets for the same thing
+
+| Target | Equivalent |
+| ------ | ---------- |
+| `make alpine` | `minictr pull alpine:3.25.0` |
+| `make alpine-demo` | run Alpine with `/bin/sh` |
+| `make alpine-check` | seven assertions against Alpine |
+| `make ubuntu` | `minictr pull ubuntu:24.04.5` |
+| `make ubuntu-demo` | run Ubuntu with `/bin/bash` |
+| `make ubuntu-check` | seven assertions against Ubuntu |
+| `make image-check` | both of the above |
 
 ## Running as root vs. unprivileged
 

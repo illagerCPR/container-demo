@@ -703,23 +703,26 @@ After the container exits, the kernel may need a moment to drain the group, so
 
 ## 6. `src/image.c`
 
-Named images. This file never touches namespaces — by the time it runs, the
-problem is simply "turn `alpine:3.25.0` into a directory".
+Images. This file never touches namespaces — by the time it runs, the problem is
+simply "turn this reference into a directory".
 
 ```c
-static const struct pinned_image {
+static const struct image_def {
 	const char *name;
 	const char *version;
-	const char *arch;
+	enum image_kind kind;
 	const char *sha256;
-} pinned[] = {
-	{"alpine", "3.25.0", "x86_64",
-	 "2ca566adec81d9e0002c2a50366c3a139236bfc9b5763165fd02809613bab568"},
+	const char *probe;
+} images[] = {
+	{"alpine", "3.25.0", KIND_ALPINE, "<digest>", "/bin/busybox"},
+	{"ubuntu", "24.04.5", KIND_UBUNTU, "<digest>", "/bin/bash"},
 };
 ```
 
-A small table of trusted archives. Anything not in it can still be fetched, but
-the user is warned that it could not be verified.
+One row per supported release, with the digest that pins it. A reference not in
+this table is **rejected**, not downloaded unverified: a root filesystem is the
+most security-sensitive thing this program handles. `probe` is the file whose
+existence proves the unpacked tree is a usable userland.
 
 ```c
 static void path_printf(char *out, size_t outlen, const char *fmt, ...)
@@ -735,9 +738,9 @@ static void path_printf(char *out, size_t outlen, const char *fmt, ...)
 }
 ```
 
-A thin `snprintf` wrapper that treats truncation as fatal. Building paths from
-a `PATH_MAX` base plus suffixes is exactly where silent truncation would
-otherwise hide, and a truncated path would point at the wrong directory.
+A thin `snprintf` wrapper that treats truncation as fatal. Building paths from a
+`PATH_MAX` base plus suffixes is exactly where silent truncation would hide, and
+a truncated path points at the wrong directory.
 
 ```c
 static int run_program(char *const argv[])
@@ -756,37 +759,45 @@ user's own tools are used. Exit code 127 is how the child reports "the program
 does not exist", which the caller distinguishes from "the program failed".
 
 ```c
-static void parse_ref(const char *ref, char *name, ...)
+static int arch_for(enum image_kind kind, const char *uname_arch, ...)
 {
-	const char *colon = strchr(ref, ':');
-	if (colon == NULL) { name = ref; version = DEFAULT; }
-	else { name = before colon; version = after colon; }
-}
-```
-
-`alpine` and `alpine:3.25.0` both work; `latest` is mapped to the pinned
-version so the checksum remains meaningful.
-
-```c
-static void cache_root(char *out, size_t outlen)
-{
-	const char *env = getenv("MINICTR_IMAGE_DIR");
-	const char *xdg = getenv("XDG_CACHE_HOME");
-	const char *home = getenv("HOME");
+	if (strcmp(uname_arch, "x86_64") == 0) {
+		snprintf(out, outlen, "%s",
+			 kind == KIND_ALPINE ? "x86_64" : "amd64");
+		return 0;
+	}
 	...
 }
 ```
 
-Cache precedence: explicit override, then the XDG cache, then `~/.cache`, then
-`/tmp`. The explicit variable matters when the same cache must be shared between
-an unprivileged pull and a privileged run.
+`uname -m` says `x86_64`, but Ubuntu calls it `amd64` and Alpine keeps
+`x86_64`; arm is `aarch64` versus `arm64`. Translating once, here, keeps every
+other function free of that quirk. The same function decides whether the host
+architecture is supported at all.
 
 ```c
-static void branch_of(const char *version, char *out, size_t outlen)
+static const struct image_def *find_def(const char *name, const char *version,
+					const char **supported)
 ```
 
-Alpine publishes under `v3.25`, not `v3.25.0`. Trimming the patch component is
-one line of string surgery and the difference between a working URL and a 404.
+Looks up the table; on a miss it builds `"alpine:3.25.0, ubuntu:24.04.5"` so the
+error message tells the user what *is* available instead of guessing.
+
+```c
+static void build_url(const struct image_def *def, ...)
+{
+	branch_of(version, branch, sizeof(branch));
+	switch (def->kind) {
+	case KIND_ALPINE: snprintf(out, outlen, ALPINE_MIRROR, ...); break;
+	case KIND_UBUNTU: snprintf(out, outlen, UBUNTU_MIRROR, ...); break;
+	}
+}
+```
+
+The two projects lay out their release trees differently — Alpine nests by
+branch and repeats the version twice, Ubuntu puts everything under
+`releases/<major.minor>/release/` — so the URL layout is a property of the
+image kind, not something to template generically.
 
 ```c
 static void download(const char *url, const char *dest)
@@ -801,7 +812,7 @@ static void download(const char *url, const char *dest)
 ```
 
 Try `curl`, fall back to `wget`, and say clearly what is missing when neither
-exists — that is the only external dependency of the whole program.
+exists — the only external dependency of the whole program.
 
 ```c
 	if (strcmp(digest, expected) != 0) {
@@ -810,8 +821,9 @@ exists — that is the only external dependency of the whole program.
 	}
 ```
 
-A mismatched archive is deleted immediately, so a retry redownloads instead of
-failing forever on a poisoned cache entry.
+A mismatched archive is deleted immediately, so a retry re-downloads instead of
+failing forever on a poisoned cache entry. The digest comes from `sha256sum`, or
+`shasum -a 256` where that is the available spelling.
 
 ```c
 	run_program(geteuid() == 0 ? root_tar : user_tar);
@@ -822,17 +834,85 @@ them; as a normal user `tar` reports errors for those entries and continues,
 which is fine for the demo.
 
 ```c
+static void extract_into(const char *archive, const char *dir)
+{
 	path_printf(staging, sizeof(staging), "%s.tmp.%d", dir, (int)getpid());
 	if (unpack(archive, staging) < 0) die("image extraction failed");
 	if (rename(staging, dir) < 0) die_errno("rename image into place");
+}
 ```
 
-Extraction happens in a staging directory that is renamed into place. An
-interrupted unpack therefore never leaves behind a directory that later looks
-like a valid cached image.
+Extraction happens in a staging directory that is renamed into place, so an
+interrupted unpack never leaves a directory that later looks like a valid cached
+image. This one function serves both downloaded images and custom archives.
 
-The executable is judged by `stat(dir/bin/busybox)`: the presence of a working
-userland, not the exit code of `tar`, decides whether an image is usable.
+```c
+static char *custom_archive(const char *archive)
+{
+	file_digest(archive, digest, sizeof(digest));
+	if (digest[0] != '\0')
+		snprintf(key, sizeof(key), "%.16s", digest);
+	else {
+		stat(archive, &st);
+		snprintf(key, sizeof(key), "m%lx", (unsigned long)st.st_mtime);
+	}
+	path_printf(dir, sizeof(dir), "%s/custom-%s", root, key);
+	if (stat(dir, &st) == 0)
+		return strdup(dir);
+	...
+}
+```
+
+A custom archive is cached by its **content digest**, so the same tarball always
+maps to the same entry and a different one never overwrites it. When no sha256
+tool exists, the fallback key is the modification time — weaker, but still
+stable enough for a cache and never confused with a verified image.
+
+```c
+	if (stat(ref, &st) == 0) {
+		if (S_ISDIR(st.st_mode))
+			return strdup(ref);
+		if (S_ISREG(st.st_mode))
+			return custom_archive(ref);
+	}
+```
+
+The dispatch is by what the reference *is*, not by how it is spelled: an
+existing directory is used in place, an existing file is treated as an archive,
+anything else is a named image. That is what makes `--image ./my-rootfs/` and
+`--image ./my-rootfs.tar.gz` work without extra flags.
+
+```c
+	if (stat(dir, &st) == 0)
+		return strdup(dir);      /* already cached, no network */
+
+	if (stat(archive, &st) != 0) {
+		path_printf(part, sizeof(part), "%s.part", archive);
+		download(url, part);
+		rename(part, archive);
+	}
+	verify(archive, def->sha256);
+	extract_into(archive, dir);
+```
+
+The whole first-use path: cache hit, download to `.part` then rename (a partial
+file must never look complete), verify, extract. Afterwards the probe file is
+checked, because a successful `tar` exit is not the same as a usable userland.
+
+```c
+void image_list(void)
+{
+	...
+	if (ent->d_name[0] == '.' ||
+	    strstr(ent->d_name, ".tgz") || strstr(ent->d_name, ".part") ||
+	    strstr(ent->d_name, ".tmp."))
+		continue;
+	printf("%s\n", ent->d_name);
+}
+```
+
+`minictr images` is a directory listing with the internal artifacts filtered
+out; it never touches the network.
 
 ---
 
@@ -970,19 +1050,35 @@ Four shell scripts sit around the C code.
 abort the script instead. The other cases assert PID 1, hostname isolation, an
 invisible host `/home`, and an UP loopback.
 
-### `scripts/check-alpine.sh` — self-test against the real image
+### `scripts/check-image.sh` — self-test against a real image
 
 ```sh
-run() {
-	if [ "$(id -u)" = 0 ]; then
-		"$RUNTIME" "$@"
-	elif ... passwordless escalation works; then
-		<escalated command> "$RUNTIME" "$@"
-	else
-		"$RUNTIME" "$@"
-	fi
-}
+RUNTIME="$1"
+REF="${2:-alpine:3.25.0}"
+RELEASE_FILE="${3:-}"
+"$RUNTIME" pull "$REF" >/dev/null
 ```
+
+The same script drives every distribution; the third argument names the release
+file to read. `make alpine-check` and `make ubuntu-check` differ only in it.
+
+```sh
+out=$(run run --image "$REF" --hostname minictr -- /bin/sh -c 'echo $$')
+[ "$out" = 1 ] || { echo "FAIL: expected PID 1, got '$out'"; exit 1; }
+```
+
+`$$` is the shell's own PID. A builtin never `exec`s, so the value printed is
+the container's PID 1 — unlike `/proc/self/status` of a *child* process, which
+reports the next PID and made an earlier version of this check fail on Ubuntu.
+
+```sh
+marker="/tmp/minictr-host-marker.$$"
+: > "$marker"
+out=$(run run --image "$REF" -- /bin/sh -c "[ -e $marker ] && echo visible || echo hidden")
+```
+
+A file created on the host that must be invisible from inside proves the host
+root is really gone, without depending on any distribution-specific path.
 
 Running privileged is preferred because inside root mode `mknod` and setuid
 binaries genuinely work; without it the script falls back to the unprivileged
@@ -1006,8 +1102,10 @@ archive holds the runtime, the tiny image, the docs and a generated
 | `make` | build the runtime and the static init |
 | `make rootfs` | install the init into `rootfs/` |
 | `make demo` / `make check` | run and test the tiny image |
-| `make alpine` | `minictr pull alpine:<version>` into the cache |
-| `make alpine-demo` / `make alpine-check` | run and test the real image |
+| `make alpine` / `make ubuntu` | `minictr pull <ref>` into the cache |
+| `make alpine-demo` / `make alpine-check` | run and test Alpine |
+| `make ubuntu-demo` / `make ubuntu-check` | run and test Ubuntu |
+| `make image-check` | both distributions |
 | `make release` | build the archives under `dist/` |
 
 ---
